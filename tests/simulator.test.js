@@ -1,149 +1,130 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { SAPIA_PROMPT } from '../src/data/walloonRetailData.js';
+import { STORES } from '../src/data/walloonRetailData.js';
+import { parseResumeText } from '../src/engine/resumeParser.js';
+import { simulateShiftCommute } from '../src/engine/transitSimulator.js';
+import { evaluateSapiaInterview, SAPIA_PRESET_ANSWERS } from '../src/engine/sapiaSimulator.js';
 import {
-  createDefaultState,
-  runSimulation,
-  compareAllWalloonPaths,
-  analyzeSapiaResponse,
-  STATUS,
-} from '../src/engine/simulatorEngine.js';
+  SAMPLE_RESUMES,
+  createDefaultShifts,
+  createDefaultSimInput,
+  runHiringSimulation,
+} from '../src/engine/hiringSimulation.js';
 
-test('Optimal 17yo Walloon path (Kmart Riverlink + strong Sapia + train-safe availability) clears all 5 gates', () => {
-  const state = {
-    ...createDefaultState(),
-    storeId: 'kmart-riverlink',
-    departmentId: 'checkout',
-    sapiaText: SAPIA_PROMPT.samples.strong,
-  };
-  const result = runSimulation(state);
-  assert.equal(result.verdict, 'INTERVIEW_READY');
-  assert.equal(result.totalFails, 0);
-  assert.equal(result.totalWarns, 0);
+const kmart = STORES.find((s) => s.id === 'kmart-riverlink');
+const iga = STORES.find((s) => s.id === 'iga-walloon');
+
+test('Resume parser reads raw text accurately: strong Walloon CV vs rookie mistake CV', () => {
+  const strong = parseResumeText(SAMPLE_RESUMES.strongWalloon17, kmart);
+  assert.equal(strong.grade, 'STRONG');
+  assert.equal(strong.hasPhone, true);
+  assert.equal(strong.hasTransitReassurance, true);
+  assert.equal(strong.negativeLicenseMatches.length, 0);
+
+  const weak = parseResumeText(SAMPLE_RESUMES.weakMistake17, kmart);
+  assert.equal(weak.grade, 'FAIL'); // Missing phone number
+  assert.ok(weak.negativeLicenseMatches.length >= 1);
+  assert.equal(weak.unprofessionalEmail, true);
 });
 
-test('Fastest walkable local path (IGA Walloon quiet-hour drop) clears all 5 gates with $0 commute', () => {
-  const state = {
-    ...createDefaultState(),
+test('Walloon T1 train clock catches real 5:30am weekend & midnight clashes while clearing Thu 4:30-9pm', () => {
+  const thuLate = simulateShiftCommute({ day: 'Thu', start: '16:30', end: '21:00' }, kmart, false);
+  assert.equal(thuLate.status, 'PASS');
+  assert.match(thuLate.summary, /3:13 PM/); // 4:13 train arrives 4:40 (late), so real math picks 3:13 PM!
+  assert.match(thuLate.summary, /9:34 PM/);
+
+  const satTooEarly = simulateShiftCommute({ day: 'Sat', start: '05:30', end: '13:00' }, kmart, false);
+  assert.equal(satTooEarly.status, 'FAIL');
+  assert.match(satTooEarly.summary, /IMPOSSIBLE BY TRAIN/);
+
+  const midnight = simulateShiftCommute({ day: 'Fri', start: '18:00', end: '23:45' }, kmart, false);
+  assert.equal(midnight.status, 'FAIL');
+  assert.match(midnight.summary, /STRANDED/);
+
+  const igaWalk = simulateShiftCommute({ day: 'Sat', start: '06:00', end: '14:00' }, iga, false);
+  assert.equal(igaWalk.status, 'PASS');
+  assert.equal(igaWalk.fareRoundTrip, 0);
+});
+
+test('Sapia 3-question HEXACO + STAR evaluator separates strong, generic, AI-pasted, and expired', () => {
+  const strong = evaluateSapiaInterview(SAPIA_PRESET_ANSWERS.strong, true);
+  assert.equal(strong.tier, 'TOP_SHORTLIST');
+  assert.equal(strong.status, 'PASS');
+
+  const weak = evaluateSapiaInterview(SAPIA_PRESET_ANSWERS.weak, true);
+  assert.equal(weak.tier, 'SCREENED_OUT');
+  assert.equal(weak.status, 'FAIL');
+
+  const ai = evaluateSapiaInterview(SAPIA_PRESET_ANSWERS.aiPasted, true);
+  assert.equal(ai.tier, 'AI_FLAGGED');
+  assert.equal(ai.aiFlaggedCount, 3);
+
+  const expired = evaluateSapiaInterview(SAPIA_PRESET_ANSWERS.strong, false);
+  assert.equal(expired.tier, 'EXPIRED');
+  assert.equal(expired.status, 'FAIL');
+});
+
+test('14-day simulation: strong Kmart Riverlink run lands confirmed Interview Invite', () => {
+  const sim = runHiringSimulation(createDefaultSimInput());
+  assert.equal(sim.outcome, 'INTERVIEW_INVITE');
+  assert.ok(sim.events.some((e) => e.status === 'INTERVIEW'));
+  assert.ok(sim.queueRanking.myRank <= 2);
+});
+
+test('14-day simulation: IGA Walloon quiet-hour walk-in wins while Friday rush drop gets ghosted', () => {
+  const win = runHiringSimulation({
+    ...createDefaultSimInput(),
     storeId: 'iga-walloon',
-    departmentId: 'checkout',
     igaDropTiming: 'quiet-midweek',
-  };
-  const result = runSimulation(state);
-  assert.equal(result.verdict, 'INTERVIEW_READY');
-  assert.equal(result.store.commute.fareAud, 0);
-  assert.equal(result.totalFails, 0);
+  });
+  assert.equal(win.outcome, 'INTERVIEW_INVITE');
+
+  const rush = runHiringSimulation({
+    ...createDefaultSimInput(),
+    storeId: 'iga-walloon',
+    igaDropTiming: 'friday-rush',
+  });
+  assert.equal(rush.outcome, 'GHOSTED_IN_POOL');
+  assert.match(rush.turningPoint, /peak rush/i);
 });
 
-test('QLD Liquor Act hard-rejects a 17-year-old at BWS / bottle shop', () => {
-  const state = {
-    ...createDefaultState(),
-    storeId: 'bws-trap',
-    departmentId: 'liquor',
-    sapiaText: SAPIA_PROMPT.samples.strong,
-  };
-  const result = runSimulation(state);
-  assert.equal(result.verdict, 'AUTO_REJECTED');
-  const gate1Ids = result.gates[0].rules.filter((r) => r.status === STATUS.FAIL).map((r) => r.id);
-  assert.ok(gate1Ids.includes('G1-QLD-LIQUOR-18'));
-});
-
-test('QLD Tobacco Act hard-rejects a 17-year-old applying to Service/Tobacco Counter', () => {
-  const state = {
-    ...createDefaultState(),
+test('14-day simulation: QLD Tobacco & Liquor laws auto-reject age 17 within 1 minute', () => {
+  const tobacco = runHiringSimulation({
+    ...createDefaultSimInput(),
     storeId: 'woolworths-riverlink',
     departmentId: 'tobacco-desk',
-    sapiaText: SAPIA_PROMPT.samples.strong,
-  };
-  const result = runSimulation(state);
-  assert.equal(result.verdict, 'AUTO_REJECTED');
-  const gate1Ids = result.gates[0].rules.filter((r) => r.status === STATUS.FAIL).map((r) => r.id);
-  assert.ok(gate1Ids.includes('G1-QLD-TOBACCO-18'));
+  });
+  assert.equal(tobacco.outcome, 'AUTO_REJECTED');
+  assert.match(tobacco.turningPoint, /Tobacco/i);
+
+  const liquor = runHiringSimulation({
+    ...createDefaultSimInput(),
+    storeId: 'bws-trap',
+    departmentId: 'liquor',
+  });
+  assert.equal(liquor.outcome, 'AUTO_REJECTED');
+  assert.match(liquor.turningPoint, /Liquor/i);
 });
 
-test('Delivery driver role hard-rejects without a driver license', () => {
-  const state = {
-    ...createDefaultState(),
-    storeId: 'coles-riverlink',
-    departmentId: 'delivery-driver',
-  };
-  const result = runSimulation(state);
-  assert.equal(result.verdict, 'AUTO_REJECTED');
-  const gate1Ids = result.gates[0].rules.filter((r) => r.status === STATUS.FAIL).map((r) => r.id);
-  assert.ok(gate1Ids.includes('G1-LICENSE-REQUIRED'));
+test('14-day simulation: making the shortlist but leaving voicemail OFF loses the interview on Day 5', () => {
+  const sim = runHiringSimulation({
+    ...createDefaultSimInput(),
+    voicemailEnabled: false,
+  });
+  assert.equal(sim.outcome, 'GHOSTED_IN_POOL');
+  assert.match(sim.turningPoint, /Day 5.*voicemail/i);
 });
 
-test('Clicking "No" to reliable transport triggers Gate 2 ATS knockout', () => {
-  const state = {
-    ...createDefaultState(),
-    storeId: 'kmart-riverlink',
-    transportAnswer: 'no-no-car',
-    sapiaText: SAPIA_PROMPT.samples.strong,
-  };
-  const result = runSimulation(state);
-  assert.equal(result.verdict, 'AUTO_REJECTED');
-  const gate2Ids = result.gates[1].rules.filter((r) => r.status === STATUS.FAIL).map((r) => r.id);
-  assert.ok(gate2Ids.includes('G2-TRANSPORT-TRAP'));
-});
-
-test('Late Nightfill at Riverlink without a lift fails Walloon hourly train check', () => {
-  const state = {
-    ...createDefaultState(),
-    storeId: 'kmart-riverlink',
-    departmentId: 'nightfill-late',
-    hasConfirmedLiftForOffHours: false,
-    sapiaText: SAPIA_PROMPT.samples.strong,
-  };
-  const result = runSimulation(state);
-  assert.equal(result.verdict, 'AUTO_REJECTED');
-  const gate1Ids = result.gates[0].rules.filter((r) => r.status === STATUS.FAIL).map((r) => r.id);
-  assert.ok(gate1Ids.includes('G1-WALLOON-TRAIN-CLASH'));
-});
-
-test('Sapia analyzer flags short generic replies AND AI-buzzword copy-paste', () => {
-  const weak = analyzeSapiaResponse(SAPIA_PROMPT.samples.weak);
-  assert.ok(weak.wordCount < 45);
-  assert.equal(weak.genericOnly, true);
-
-  const ai = analyzeSapiaResponse(SAPIA_PROMPT.samples.aiBuzzword);
-  assert.ok(ai.matchedBuzzwords.length >= 3);
-
-  const stateWithAi = {
-    ...createDefaultState(),
+test('14-day simulation: Saturday 5:30am shift fails Walloon T1 train clock before Sapia ever runs', () => {
+  const shifts = createDefaultShifts().map((sh) =>
+    sh.day === 'Sat' ? { ...sh, enabled: true, start: '05:30', end: '13:00' } : sh
+  );
+  const sim = runHiringSimulation({
+    ...createDefaultSimInput(),
     storeId: 'woolworths-riverlink',
-    sapiaText: SAPIA_PROMPT.samples.aiBuzzword,
-  };
-  const result = runSimulation(stateWithAi);
-  assert.equal(result.verdict, 'AUTO_REJECTED');
-  const gate4Ids = result.gates[3].rules.filter((r) => r.status === STATUS.FAIL).map((r) => r.id);
-  assert.ok(gate4Ids.includes('G4-SAPIA-AI-FLAG'));
-});
-
-test('ALDI adult listing fails while Junior Store Assistant passes', () => {
-  const adultAttempt = runSimulation({
-    ...createDefaultState(),
-    storeId: 'aldi-riverlink',
-    aldiListingType: 'adult',
+    shifts,
   });
-  assert.equal(adultAttempt.verdict, 'AUTO_REJECTED');
-
-  const juniorAttempt = runSimulation({
-    ...createDefaultState(),
-    storeId: 'aldi-riverlink',
-    aldiListingType: 'junior',
-  });
-  assert.equal(juniorAttempt.verdict, 'INTERVIEW_READY');
-});
-
-test('Deterministic comparison matrix ranks viable Walloon stores above BWS legal trap', () => {
-  const state = {
-    ...createDefaultState(),
-    sapiaText: SAPIA_PROMPT.samples.strong,
-  };
-  const comparison = compareAllWalloonPaths(state);
-  assert.equal(comparison.length, 8);
-  assert.equal(comparison[0].verdict, 'INTERVIEW_READY');
-  assert.equal(comparison[comparison.length - 1].store.id, 'bws-trap');
-  assert.equal(comparison[comparison.length - 1].verdict, 'AUTO_REJECTED');
+  assert.equal(sim.outcome, 'AUTO_REJECTED');
+  assert.match(sim.turningPoint, /Walloon train clash/i);
 });

@@ -1,34 +1,25 @@
+import { STORES, DEPARTMENTS } from './data/walloonRetailData.js';
+import { SAPIA_QUESTIONS, SAPIA_PRESET_ANSWERS } from './engine/sapiaSimulator.js';
 import {
-  STORES,
-  DEPARTMENTS,
-  AVAILABILITY_SLOTS,
-  RESUME_CHECKLIST,
-  SAPIA_PROMPT,
-} from './data/walloonRetailData.js';
-import {
-  createDefaultState,
-  runSimulation,
-  compareAllWalloonPaths,
-  analyzeSapiaResponse,
-  getStoreById,
-} from './engine/simulatorEngine.js';
+  SAMPLE_RESUMES,
+  createDefaultShifts,
+  createDefaultSimInput,
+  runHiringSimulation,
+} from './engine/hiringSimulation.js';
 
-const STAGE_LABELS = [
-  { id: 0, short: 'Store & Transit' },
-  { id: 1, short: 'ATS & Shifts' },
-  { id: 2, short: 'Resume Scan' },
-  { id: 3, short: 'Portal Screen' },
-  { id: 4, short: 'Get Invited' },
+const INPUT_TABS = [
+  { id: 0, label: 'Store & Setup' },
+  { id: 1, label: 'Your Resume' },
+  { id: 2, label: 'Shift Clock' },
+  { id: 3, label: 'Portal Answers' },
 ];
 
-let state = {
-  ...createDefaultState(),
-  sapiaText: SAPIA_PROMPT.samples.strong,
-};
-let activeStage = 0;
+let input = createDefaultSimInput();
+let activeTab = 0;
+let runHistory = [];
 
-function escapeHtml(str) {
-  return String(str)
+function esc(str) {
+  return String(str ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -36,142 +27,145 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-function renderAll() {
-  const sim = runSimulation(state);
+function getTabStatuses(sim) {
+  // Tab 0: Store & Setup
+  const tab0Blocked = sim.events.some((e) => e.actor === 'Portal Knockout Filter' && e.status === 'BLOCKED');
+  const tab0 = tab0Blocked ? 'FAIL' : !input.voicemailEnabled ? 'WARN' : 'PASS';
+
+  // Tab 1: Resume
+  const tab1 = sim.resume.grade === 'FAIL' ? 'FAIL' : sim.resume.grade === 'STRONG' ? 'PASS' : 'WARN';
+
+  // Tab 2: Shift Clock
+  const tab2 =
+    sim.timetable.results.length === 0 || sim.timetable.failedShifts.length > 0
+      ? 'FAIL'
+      : sim.timetable.peakHits < 2 || sim.timetable.warnShifts.length > 0
+      ? 'WARN'
+      : 'PASS';
+
+  // Tab 3: Portal Answers
+  let tab3 = 'PASS';
+  if (sim.store.assessmentType === 'sapia') {
+    tab3 = sim.sapia.status;
+  } else if (sim.store.assessmentType === 'direct-drop') {
+    tab3 = input.igaDropTiming === 'quiet-midweek' ? 'PASS' : input.igaDropTiming === 'friday-rush' ? 'FAIL' : 'WARN';
+  } else if (sim.store.assessmentType === 'coles-eoi') {
+    tab3 = input.colesMultiStore ? 'PASS' : 'WARN';
+  }
+
+  return [tab0, tab1, tab2, tab3];
+}
+
+function logRun(sim, label = null) {
+  const runNum = runHistory.length + 1;
+  runHistory.unshift({
+    runNum,
+    label,
+    storeName: sim.store.name,
+    deptLabel: sim.dept.label,
+    outcome: sim.outcome,
+    turningPoint: sim.turningPoint,
+    rankText: sim.queueRanking
+      ? `#${sim.queueRanking.myRank} of ${sim.queueRanking.totalInCohort}${sim.queueRanking.rescuedByFollowUp ? ' (rescued by walk-in)' : ''}`
+      : 'Stopped before shortlist',
+  });
+  if (runHistory.length > 10) runHistory.pop();
+}
+
+function renderAll(preserveFocus = false) {
+  const sim = runHiringSimulation(input);
   renderTabs(sim);
-  renderStageContent(sim);
-  renderVerdictAndAudit(sim);
-  renderComparisonTable();
+  if (!preserveFocus) {
+    renderInputPanel(sim);
+  } else {
+    updateLiveInPlaceMetrics(sim);
+  }
+  renderReplay(sim);
+  renderHistory();
 }
 
 function renderTabs(sim) {
-  const container = document.getElementById('stage-tabs');
-  container.innerHTML = STAGE_LABELS.map((tab, idx) => {
-    const gate = sim.gates[idx];
-    const isActive = idx === activeStage;
-    return `
-      <button
-        type="button"
-        id="tab-stage-${idx}"
-        class="step-tab ${isActive ? 'active' : ''}"
-        aria-current="${isActive ? 'step' : 'false'}"
-        data-stage="${idx}"
-      >
+  const statuses = getTabStatuses(sim);
+  const el = document.getElementById('input-tabs');
+  el.innerHTML = INPUT_TABS.map(
+    (tab, idx) => `
+      <button type="button" id="input-tab-${idx}" class="step-tab ${idx === activeTab ? 'active' : ''}" data-tab="${idx}">
         <span class="step-tab-top">
-          <span class="step-num">GATE ${idx + 1}</span>
-          <span class="status-dot ${gate.status}" title="${gate.status}"></span>
+          <span class="step-num">STEP ${idx + 1}</span>
+          <span class="status-dot ${statuses[idx]}" title="${statuses[idx]}"></span>
         </span>
-        <span class="step-name">${escapeHtml(tab.short)}</span>
+        <span class="step-name">${esc(tab.label)}</span>
       </button>
-    `;
-  }).join('');
+    `
+  ).join('');
 
-  container.querySelectorAll('.step-tab').forEach((btn) => {
+  el.querySelectorAll('.step-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
-      activeStage = Number(btn.dataset.stage);
+      activeTab = Number(btn.dataset.tab);
       renderAll();
     });
   });
 }
 
-function renderStageContent(sim) {
-  const container = document.getElementById('stage-content');
-  const store = sim.store;
-  let bodyHtml = '';
+function renderInputPanel(sim) {
+  const el = document.getElementById('input-panel');
 
-  if (activeStage === 0) {
-    bodyHtml = `
-      <p class="stage-intro">
-        Choose a real retail store reachable from <strong>Walloon, QLD (4306)</strong> without a car, plus the department you apply for. The engine checks real Queensland age laws (17yo), license rules, and Walloon T1 train constraints.
-      </p>
+  if (activeTab === 0) {
+    el.innerHTML = `
+      <p class="stage-intro">Pick the real Walloon / Ipswich store and role you are applying for, plus how you answer the portal's setup questions.</p>
 
       <div class="field-group">
-        <label class="field-label" for="select-store">1. Real Local Retail Store</label>
-        <span class="field-hint">Every option below is an actual store on the Walloon → Ipswich rail corridor or walking distance in Walloon.</span>
-        <select id="select-store">
+        <label class="field-label" for="sel-store">Target Retail Store</label>
+        <select id="sel-store">
           ${STORES.map(
             (s) =>
-              `<option value="${s.id}" ${s.id === state.storeId ? 'selected' : ''}>${escapeHtml(s.name)} — ${escapeHtml(s.hub)} (${s.commute.durationMinutes} min · $${s.commute.fareAud.toFixed(2)})</option>`
+              `<option value="${s.id}" ${s.id === input.storeId ? 'selected' : ''}>${esc(s.name)} — ${esc(s.hub)} (${s.commute.durationMinutes} min · $${s.commute.fareAud.toFixed(2)})</option>`
           ).join('')}
         </select>
       </div>
 
       <div class="field-group">
-        <label class="field-label" for="select-department">2. Department / Role Applied For</label>
-        <span class="field-hint">Try selecting Tobacco Counter, Bottle Shop, Delivery Driver, or Late Nightfill to test real automatic rejections.</span>
-        <select id="select-department">
+        <label class="field-label" for="sel-dept">Department / Job Title Applied For</label>
+        <select id="sel-dept">
           ${DEPARTMENTS.map(
-            (d) =>
-              `<option value="${d.id}" ${d.id === state.departmentId ? 'selected' : ''}>${escapeHtml(d.label)}</option>`
+            (d) => `<option value="${d.id}" ${d.id === input.departmentId ? 'selected' : ''}>${esc(d.label)}</option>`
           ).join('')}
         </select>
       </div>
 
       <div class="field-group">
-        <span class="field-label">3. Eligibility &amp; Off-Hours Lift Check</span>
+        <span class="field-label">Portal Question: "Do you have reliable transport to get to shifts?"</span>
         <div class="option-list">
-          <label class="option-item ${state.hasWorkRights ? 'selected' : ''}">
-            <input type="checkbox" id="chk-work-rights" ${state.hasWorkRights ? 'checked' : ''} />
-            <span class="option-content">
-              <span class="option-title">Valid Australian working rights (Citizen, PR, or work-permitted visa)</span>
-              <span class="option-desc">Verified via birth certificate, passport, or VEVO during onboarding.</span>
+          <label class="option-item ${input.transportAnswer === 'yes-public-transport' ? 'selected' : ''}">
+            <input type="radio" name="transportAnswer" id="opt-transport-yes" value="yes-public-transport" ${input.transportAnswer === 'yes-public-transport' ? 'checked' : ''} />
+            <span>
+              <span class="option-title">Yes (backed by Walloon T1 train / walking)</span>
+              <span class="option-desc">Clears ATS filter truthfully when your shift hours fit the train timetable.</span>
             </span>
           </label>
-          <label class="option-item ${state.hasConfirmedLiftForOffHours ? 'selected' : ''}">
-            <input type="checkbox" id="chk-lift" ${state.hasConfirmedLiftForOffHours ? 'checked' : ''} />
-            <span class="option-content">
-              <span class="option-title">I have a guaranteed parent/family car lift for 5:00 AM opens or midnight finishes</span>
-              <span class="option-desc">Leave unchecked if you rely strictly on walking or Walloon Station's hourly T1 train.</span>
-            </span>
-          </label>
-        </div>
-      </div>
-    `;
-  } else if (activeStage === 1) {
-    bodyHtml = `
-      <p class="stage-intro">
-        This stage replicates the exact online knockout questions and availability matrix that silently filter out most 17-year-old applicants before a human ever reads their name.
-      </p>
-
-      <div class="field-group">
-        <span class="field-label">1. Portal Question: "Do you have reliable transport to get to your shifts?"</span>
-        <div class="option-list">
-          <label class="option-item ${state.transportAnswer === 'yes-public-transport' ? 'selected' : ''}">
-            <input type="radio" name="transportAnswer" id="radio-transport-yes" value="yes-public-transport" ${state.transportAnswer === 'yes-public-transport' ? 'checked' : ''} />
-            <span class="option-content">
-              <span class="option-title">Yes — backed by Walloon Station T1 train ($0.50) / walking to IGA Walloon</span>
-              <span class="option-desc">Truthful answer when your selected shift windows match train or walking hours.</span>
-            </span>
-          </label>
-          <label class="option-item ${state.transportAnswer === 'no-no-car' ? 'risk' : ''}">
-            <input type="radio" name="transportAnswer" id="radio-transport-no" value="no-no-car" ${state.transportAnswer === 'no-no-car' ? 'checked' : ''} />
-            <span class="option-content">
-              <span class="option-title">No — I clicked "No" because I don't have a driver's license or car yet</span>
-              <span class="option-desc">Common 17-year-old mistake that triggers an instant automatic ATS rejection.</span>
+          <label class="option-item ${input.transportAnswer === 'no-no-car' ? 'risk' : ''}">
+            <input type="radio" name="transportAnswer" id="opt-transport-no" value="no-no-car" ${input.transportAnswer === 'no-no-car' ? 'checked' : ''} />
+            <span>
+              <span class="option-title">No (clicked No because I have no car/license)</span>
+              <span class="option-desc">Triggers an instant automated portal knockout.</span>
             </span>
           </label>
         </div>
       </div>
 
       ${
-        store.agePolicy.juniorListingRequired
+        sim.store.agePolicy.juniorListingRequired
           ? `
         <div class="field-group">
-          <span class="field-label">ALDI Specific Check: Which ALDI job ad did you apply to?</span>
+          <span class="field-label">ALDI Job Ad Selected</span>
           <div class="option-list">
-            <label class="option-item ${state.aldiListingType === 'junior' ? 'selected' : ''}">
-              <input type="radio" name="aldiListingType" id="radio-aldi-junior" value="junior" ${state.aldiListingType === 'junior' ? 'checked' : ''} />
-              <span class="option-content">
-                <span class="option-title">Junior Store Assistant (Under-18 pipeline)</span>
-                <span class="option-desc">Designed for teens; allows parent/guardian support under 18.</span>
-              </span>
+            <label class="option-item ${input.aldiListingType === 'junior' ? 'selected' : ''}">
+              <input type="radio" name="aldiListingType" value="junior" ${input.aldiListingType === 'junior' ? 'checked' : ''} />
+              <span><span class="option-title">Junior Store Assistant (Under-18)</span></span>
             </label>
-            <label class="option-item ${state.aldiListingType === 'adult' ? 'risk' : ''}">
-              <input type="radio" name="aldiListingType" id="radio-aldi-adult" value="adult" ${state.aldiListingType === 'adult' ? 'checked' : ''} />
-              <span class="option-content">
-                <span class="option-title">Standard Store Assistant (Adult flat-rate listing)</span>
-                <span class="option-desc">Screens for full adult-tier availability and responsibilities.</span>
-              </span>
+            <label class="option-item ${input.aldiListingType === 'adult' ? 'risk' : ''}">
+              <input type="radio" name="aldiListingType" value="adult" ${input.aldiListingType === 'adult' ? 'checked' : ''} />
+              <span><span class="option-title">Standard Store Assistant (Adult flat rate)</span></span>
             </label>
           </div>
         </div>
@@ -180,639 +174,523 @@ function renderStageContent(sim) {
       }
 
       ${
-        store.id !== 'iga-walloon' && store.assessmentType !== 'coles-eoi'
+        sim.store.id !== 'iga-walloon'
           ? `
         <div class="field-group">
-          <span class="field-label">2. Application Channel Strategy</span>
-          <div class="option-list">
-            <label class="option-item ${state.applicationChannel === 'live-vacancy' ? 'selected' : ''}">
-              <input type="radio" name="applicationChannel" id="radio-channel-live" value="live-vacancy" ${state.applicationChannel === 'live-vacancy' ? 'checked' : ''} />
-              <span class="option-content">
-                <span class="option-title">Apply to active store vacancies first (plus EOI as backup)</span>
-                <span class="option-desc">Routes straight into a store manager's active shortlist.</span>
-              </span>
-            </label>
-            <label class="option-item ${state.applicationChannel === 'eoi-only' ? 'risk' : ''}">
-              <input type="radio" name="applicationChannel" id="radio-channel-eoi" value="eoi-only" ${state.applicationChannel === 'eoi-only' ? 'checked' : ''} />
-              <span class="option-content">
-                <span class="option-title">Join general Talent Community / EOI only and wait</span>
-                <span class="option-desc">Often sits untouched until seasonal hiring opens.</span>
-              </span>
-            </label>
-          </div>
+          <label class="field-label" for="sel-timing">When Are You Applying?</label>
+          <select id="sel-timing">
+            <option value="day-1-live" ${input.postingTiming === 'day-1-live' ? 'selected' : ''}>Day 1 of a live store job ad (fresh shortlist)</option>
+            <option value="day-12-late" ${input.postingTiming === 'day-12-late' ? 'selected' : ''}>Day 12 of an old ad (shortlist nearly full)</option>
+            <option value="cold-eoi" ${input.postingTiming === 'cold-eoi' ? 'selected' : ''}>General Expression of Interest (EOI) talent pool</option>
+          </select>
         </div>
       `
           : ''
       }
 
       <div class="field-group">
-        <span class="field-label">3. Your 7-Day Availability Matrix</span>
-        <span class="field-hint">Tick the shift windows you honestly enter on the online portal. Peak retail blocks + train-safe hours are checked live.</span>
+        <span class="field-label">Real-Life Practical Details</span>
         <div class="option-list">
-          ${AVAILABILITY_SLOTS.map((slot) => {
-            const checked = state.availability.includes(slot.id);
-            const itemClass = checked ? (slot.trainSafe ? 'selected' : 'risk') : '';
-            return `
-              <label class="option-item ${itemClass}">
-                <input type="checkbox" class="chk-avail" id="avail-${slot.id}" value="${slot.id}" ${checked ? 'checked' : ''} />
-                <span class="option-content">
-                  <span class="option-title">${escapeHtml(slot.label)}</span>
-                  <span class="option-desc">${escapeHtml(slot.detail)}</span>
-                </span>
-              </label>
-            `;
-          }).join('')}
-        </div>
-      </div>
-    `;
-  } else if (activeStage === 2) {
-    bodyHtml = `
-      <p class="stage-intro">
-        Retail store managers spend roughly 10 seconds scanning a first-job resume. Toggle each real element below to simulate what gets a 17-year-old from Walloon shortlisted versus skipped.
-      </p>
-
-      <div class="field-group">
-        <span class="field-label">1-Page Walloon First-Job Resume Audit</span>
-        <div class="option-list">
-          ${RESUME_CHECKLIST.map((item) => {
-            const checked = Boolean(state.resumeChecks[item.id]);
-            return `
-              <label class="option-item ${checked ? 'selected' : ''}">
-                <input type="checkbox" class="chk-resume" id="resume-${item.id}" value="${item.id}" ${checked ? 'checked' : ''} />
-                <span class="option-content">
-                  <span class="option-title">${escapeHtml(item.label)}</span>
-                  <span class="option-desc">${escapeHtml(item.why)}</span>
-                </span>
-              </label>
-            `;
-          }).join('')}
-        </div>
-      </div>
-    `;
-  } else if (activeStage === 3) {
-    if (store.assessmentType === 'sapia') {
-      const analysis = analyzeSapiaResponse(state.sapiaText);
-      const wcStatus =
-        analysis.wordCount === 0 || analysis.wordCount < 45
-          ? 'FAIL'
-          : analysis.wordCount > 180
-          ? 'WARN'
-          : 'PASS';
-
-      bodyHtml = `
-        <p class="stage-intro">
-          <strong>${escapeHtml(store.brand)}</strong> uses <strong>Sapia.ai</strong> for its online interactive chat interview (5 written behavioural questions, untimed, 48-hour deadline). Type your own real answer below—or load the sample presets to see how the rubric responds.
-        </p>
-
-        <div class="sapia-prompt-box">
-          <p class="sapia-prompt-q">Simulated Sapia Prompt: "${escapeHtml(SAPIA_PROMPT.question)}"</p>
-          <ul class="sapia-rules">
-            ${SAPIA_PROMPT.officialRules.map((r) => `<li>${escapeHtml(r)}</li>`).join('')}
-          </ul>
-        </div>
-
-        <div class="sample-actions">
-          <button type="button" class="btn btn-sm" id="btn-sample-strong">Load Strong 17yo Answer</button>
-          <button type="button" class="btn btn-sm" id="btn-sample-weak">Load Weak Generic Answer</button>
-          <button type="button" class="btn btn-sm" id="btn-sample-ai">Load AI-Buzzword Answer (Flagged)</button>
-          <button type="button" class="btn btn-sm" id="btn-sample-clear">Clear &amp; Write Your Own</button>
-        </div>
-
-        <div class="field-group">
-          <label class="field-label" for="sapia-textarea">Your Written Chat Interview Response</label>
-          <textarea id="sapia-textarea" placeholder="Write a 50–150 word real example from school, sport, volunteering, or home...">${escapeHtml(state.sapiaText)}</textarea>
-          <div class="word-meter">
-            <span>Word count: <strong id="sapia-word-count">${analysis.wordCount}</strong> (target: 50–150 words)</span>
-            <span>AI buzzwords: <strong>${analysis.matchedBuzzwords.length}</strong></span>
-          </div>
-          <div class="rubric-pills">
-            <span class="rubric-pill ${wcStatus}">Length: ${analysis.wordCount}w</span>
-            <span class="rubric-pill ${analysis.matchedBuzzwords.length === 0 ? 'PASS' : 'FAIL'}">Human Voice</span>
-            <span class="rubric-pill ${analysis.hasSpecificEvent && !analysis.genericOnly ? 'PASS' : 'FAIL'}">Real Event (S)</span>
-            <span class="rubric-pill ${analysis.hasPersonalAction ? 'PASS' : 'WARN'}">"I" Action (A)</span>
-            <span class="rubric-pill ${analysis.hasResult ? 'PASS' : 'WARN'}">Outcome (R)</span>
-          </div>
-        </div>
-      `;
-    } else if (store.assessmentType === 'coles-eoi') {
-      bodyHtml = `
-        <p class="stage-intro">
-          <strong>Coles</strong> recruits Store Team Members via its <strong>Expression of Interest (EOI)</strong> Talent Pool and matches candidates based on official "matchability" before inviting them to an onsite <strong>walkaround group interview</strong> (up to 3 candidates).
-        </p>
-
-        <div class="field-group">
-          <span class="field-label">Coles EOI Matchability &amp; Walkaround Simulation</span>
-          <div class="option-list">
-            <label class="option-item ${state.colesMultiStore ? 'selected' : ''}">
-              <input type="checkbox" id="chk-coles-multi" ${state.colesMultiStore ? 'checked' : ''} />
-              <span class="option-content">
-                <span class="option-title">Select BOTH Coles Riverlink AND Coles Redbank Plaza in EOI</span>
-                <span class="option-desc">Both sit directly on the $0.50 Ipswich train line—doubling matchability without needing a car.</span>
-              </span>
-            </label>
-            <label class="option-item ${state.colesWalkaroundReady ? 'selected' : ''}">
-              <input type="checkbox" id="chk-coles-walkaround" ${state.colesWalkaroundReady ? 'checked' : ''} />
-              <span class="option-content">
-                <span class="option-title">Prepared for Coles onsite walkaround interview (neat shoes, 2 short teamwork stories)</span>
-                <span class="option-desc">Coles previews store duties on the shop floor with up to 3 candidates at once.</span>
-              </span>
-            </label>
-          </div>
-        </div>
-      `;
-    } else if (store.assessmentType === 'aldi-video') {
-      bodyHtml = `
-        <p class="stage-intro">
-          <strong>ALDI</strong> screens Junior Store Assistants via a recruiter resume check followed by a short phone or one-way recorded <strong>video interview</strong> before inviting candidates to meet the Store Manager.
-        </p>
-
-        <div class="field-group">
-          <span class="field-label">ALDI Phone / Video Screen Readiness</span>
-          <div class="option-list">
-            <label class="option-item ${state.aldiVideoReady ? 'selected' : ''}">
-              <input type="checkbox" id="chk-aldi-video" ${state.aldiVideoReady ? 'checked' : ''} />
-              <span class="option-content">
-                <span class="option-title">Rehearsed crisp 60-second answers on fast pace, multitasking, and Walloon train punctuality</span>
-                <span class="option-desc">ALDI looks for high energy, efficiency, and willingness to switch between registers and stock quickly.</span>
-              </span>
-            </label>
-          </div>
-        </div>
-      `;
-    } else {
-      bodyHtml = `
-        <p class="stage-intro">
-          <strong>IGA Walloon (2 Queen St)</strong> is an independent local supermarket right in Walloon. Instead of a corporate Sapia queue, <em>how and when</em> you introduce yourself to the Store Manager decides whether you get interviewed.
-        </p>
-
-        <div class="field-group">
-          <span class="field-label">Choose Your IGA Walloon Application Move</span>
-          <div class="option-list">
-            <label class="option-item ${state.igaDropTiming === 'quiet-midweek' ? 'selected' : ''}">
-              <input type="radio" name="igaDropTiming" id="radio-iga-quiet" value="quiet-midweek" ${state.igaDropTiming === 'quiet-midweek' ? 'checked' : ''} />
-              <span class="option-content">
-                <span class="option-title">Walk in Tue–Wed 10:00 AM – 2:00 PM (quiet hours), dressed neatly, ask for Store Manager</span>
-                <span class="option-desc">Say: "Hi, I'm 17, I live locally in Walloon so I can walk here for shifts—are you taking resumes for junior checkout or stocking?"</span>
-              </span>
-            </label>
-            <label class="option-item ${state.igaDropTiming === 'online-only' ? 'risk' : ''}">
-              <input type="radio" name="igaDropTiming" id="radio-iga-online" value="online-only" ${state.igaDropTiming === 'online-only' ? 'checked' : ''} />
-              <span class="option-content">
-                <span class="option-title">Only wait for an online Seek/Indeed listing without ever visiting</span>
-                <span class="option-desc">Many local IGAs fill junior casual spots from walk-in resumes before paying for a job ad.</span>
-              </span>
-            </label>
-            <label class="option-item ${state.igaDropTiming === 'friday-rush' ? 'risk' : ''}">
-              <input type="radio" name="igaDropTiming" id="radio-iga-rush" value="friday-rush" ${state.igaDropTiming === 'friday-rush' ? 'checked' : ''} />
-              <span class="option-content">
-                <span class="option-title">Drop resume at the register during Friday 5:00 PM / Saturday rush</span>
-                <span class="option-desc">Managers are slammed during peak trade—resumes dropped then usually get buried.</span>
-              </span>
-            </label>
-          </div>
-        </div>
-      `;
-    }
-  } else {
-    bodyHtml = `
-      <p class="stage-intro">
-        Passing online filters is only half the game—many qualified 17-year-olds still miss interviews because of unanswered callbacks, expired 48-hour links, or sitting passively in a talent pool.
-      </p>
-
-      <div class="field-group">
-        <span class="field-label">Post-Application Conversion Moves</span>
-        <div class="option-list">
-          <label class="option-item ${state.voicemailReady ? 'selected' : ''}">
-            <input type="checkbox" id="chk-voicemail" ${state.voicemailReady ? 'checked' : ''} />
-            <span class="option-content">
-              <span class="option-title">Polite phone voicemail enabled + check email &amp; spam daily (for 48h Sapia invites)</span>
-              <span class="option-desc">Store managers frequently call once during school hours—a clear voicemail lets them leave an interview callback number.</span>
+          <label class="option-item ${input.hasWorkRights ? 'selected' : ''}">
+            <input type="checkbox" id="chk-workrights" ${input.hasWorkRights ? 'checked' : ''} />
+            <span><span class="option-title">Valid Australian working rights</span></span>
+          </label>
+          <label class="option-item ${input.voicemailEnabled ? 'selected' : ''}">
+            <input type="checkbox" id="chk-voicemail" ${input.voicemailEnabled ? 'checked' : ''} />
+            <span>
+              <span class="option-title">Polite voicemail enabled on my mobile (for school-hour callbacks)</span>
+              <span class="option-desc">Managers often call once at 1–2 PM while you are in class.</span>
             </span>
           </label>
           ${
-            store.id !== 'iga-walloon'
+            sim.store.id !== 'iga-walloon'
               ? `
-            <label class="option-item ${state.followUpInStore ? 'selected' : ''}">
-              <input type="checkbox" id="chk-followup" ${state.followUpInStore ? 'checked' : ''} />
-              <span class="option-content">
-                <span class="option-title">Quiet-hour in-store follow-up with 1-page resume + Online Application Reference #</span>
-                <span class="option-desc">After submitting online, visit Riverlink/Booval Tue–Wed quiet hours (or ~3:45 PM) so the duty manager can pull your profile out of the pool.</span>
+            <label class="option-item ${input.quietHourFollowUp ? 'selected' : ''}">
+              <input type="checkbox" id="chk-followup" ${input.quietHourFollowUp ? 'checked' : ''} />
+              <span>
+                <span class="option-title">Visit the store during quiet hours (Tue–Wed 10am–2pm) with online Application ID</span>
+                <span class="option-desc">Can rescue a borderline Talent Pool ranking (#3 → callback list).</span>
               </span>
             </label>
           `
               : ''
           }
+          <label class="option-item ${input.hasLiftForOffHours ? 'selected' : ''}">
+            <input type="checkbox" id="chk-lift" ${input.hasLiftForOffHours ? 'checked' : ''} />
+            <span><span class="option-title">I have a guaranteed family car lift for 5am opens / midnight closes</span></span>
+          </label>
         </div>
       </div>
+    `;
+  } else if (activeTab === 1) {
+    el.innerHTML = `
+      <p class="stage-intro">
+        Paste or edit <strong>your actual resume text</strong> below. The simulator parses your raw words—just like an ATS and a busy Store Manager doing a 10-second scan.
+      </p>
 
-      <div class="sapia-prompt-box">
-        <p class="sapia-prompt-q">Recommended Weekly Walloon Action Plan (No Car Required)</p>
-        <ul class="sapia-rules">
-          <li><strong>Day 1 (Walloon):</strong> Walk into <strong>IGA Walloon</strong> (2 Queen St) Tue–Wed 10am–2pm with a 1-page resume.</li>
-          <li><strong>Day 1–2 (Online — Riverlink):</strong> Apply simultaneously to <strong>Kmart</strong>, <strong>Target</strong>, <strong>Woolworths</strong>, <strong>Coles EOI</strong> (Riverlink + Redbank), and <strong>ALDI Junior Store Assistant</strong>.</li>
-          <li><strong>Within 24 hours of Sapia email:</strong> Complete Sapia chat answers in your own 50–150 word STAR voice (never copy-paste AI text).</li>
-          <li><strong>Day 4–5 ($1.00 return train):</strong> Catch the 13-min T1 train from Walloon Station to Ipswich, walk to Riverlink during quiet afternoon hours, and introduce yourself cleanly with your online reference numbers.</li>
-        </ul>
+      <div class="sample-actions">
+        <button type="button" class="btn btn-sm" id="btn-cv-strong">Load Strong Walloon 17yo CV</button>
+        <button type="button" class="btn btn-sm" id="btn-cv-weak">Load Rookie Mistake CV</button>
+        <button type="button" class="btn btn-sm" id="btn-cv-clear">Clear &amp; Paste My Own</button>
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="resume-textarea">Raw Resume Text</label>
+        <textarea id="resume-textarea" class="resume-editor" placeholder="Paste your actual resume text here...">${esc(input.resumeText)}</textarea>
+      </div>
+
+      <div class="parser-box" id="resume-parser-live">
+        ${renderResumeParserHtml(sim.resume)}
+      </div>
+    `;
+  } else if (activeTab === 2) {
+    el.innerHTML = `
+      <p class="stage-intro">
+        Set your <strong>real weekly availability clock times</strong>. Every ticked day is tested against Walloon Station's real hourly T1 train times (<code>:13</code> outbound to Ipswich, <code>:34 → :47</code> back to Walloon) and store peak demand.
+      </p>
+
+      <div class="field-group">
+        <label class="option-item ${input.schoolHolidaysAvailable ? 'selected' : ''}">
+          <input type="checkbox" id="chk-holidays" ${input.schoolHolidaysAvailable ? 'checked' : ''} />
+          <span>
+            <span class="option-title">Available full weekdays during Queensland school holidays</span>
+            <span class="option-desc">Major advantage for casual junior rosters.</span>
+          </span>
+        </label>
+      </div>
+
+      <div class="shift-rows">
+        ${input.shifts
+          .map((shift, idx) => {
+            const simShift = sim.timetable.results.find((r) => r.id === shift.id);
+            const cls = shift.enabled && simShift ? simShift.status : '';
+            return `
+              <div class="shift-row ${cls}">
+                <div class="shift-top">
+                  <label class="shift-day-toggle">
+                    <input type="checkbox" class="shift-enable" data-idx="${idx}" id="shift-en-${shift.id}" ${shift.enabled ? 'checked' : ''} />
+                    <span>${shift.day}</span>
+                  </label>
+                  <div class="shift-times">
+                    <input type="time" class="shift-start" data-idx="${idx}" id="shift-start-${shift.id}" value="${shift.start}" ${shift.enabled ? '' : 'disabled'} />
+                    <span>to</span>
+                    <input type="time" class="shift-end" data-idx="${idx}" id="shift-end-${shift.id}" value="${shift.end}" ${shift.enabled ? '' : 'disabled'} />
+                  </div>
+                </div>
+                ${
+                  shift.enabled && simShift
+                    ? `<p class="shift-commute-note">[${simShift.status}] ${esc(simShift.summary)}</p>`
+                    : ''
+                }
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    `;
+  } else {
+    // Tab 3: Portal-Specific Answers
+    if (sim.store.assessmentType === 'sapia') {
+      el.innerHTML = `
+        <p class="stage-intro">
+          <strong>${esc(sim.store.brand)}</strong> sends a <strong>Sapia.ai</strong> written chat interview right after you apply (48-hour expiry). Type your actual responses to these 3 behavioural prompts—scored live on STAR depth, HEXACO retail traits, word count (50–150w), and AI-buzzword detection.
+        </p>
+
+        <div class="field-group">
+          <label class="option-item ${input.completedSapiaIn48h ? 'selected' : 'risk'}">
+            <input type="checkbox" id="chk-sapia-48h" ${input.completedSapiaIn48h ? 'checked' : ''} />
+            <span>
+              <span class="option-title">Completed Sapia chat link within the 48-hour deadline</span>
+              <span class="option-desc">Uncheck to simulate missing the email in your spam folder.</span>
+            </span>
+          </label>
+        </div>
+
+        <div class="sample-actions">
+          <button type="button" class="btn btn-sm" id="btn-sapia-strong">Load Strong 17yo Answers</button>
+          <button type="button" class="btn btn-sm" id="btn-sapia-weak">Load Short Generic Answers</button>
+          <button type="button" class="btn btn-sm" id="btn-sapia-ai">Load AI-Pasted Answers (Flagged)</button>
+          <button type="button" class="btn btn-sm" id="btn-sapia-clear">Clear &amp; Type My Own</button>
+        </div>
+
+        ${SAPIA_QUESTIONS.map((q) => {
+          const evalQ = sim.sapia?.perQuestion.find((p) => p.questionId === q.id);
+          const badgeCls = evalQ ? evalQ.status : 'WARN';
+          const wc = evalQ ? evalQ.wordCount : 0;
+          return `
+            <div class="sapia-q-card">
+              <div class="sapia-q-head">
+                <span class="sapia-q-label">${esc(q.label)}</span>
+                <span class="pill ${badgeCls}" id="sapia-badge-${q.id}">${wc}w · ${badgeCls}</span>
+              </div>
+              <p class="sapia-q-prompt">"${esc(q.prompt)}"</p>
+              <textarea class="sapia-editor sapia-q-input" id="sapia-in-${q.id}" data-qid="${q.id}" placeholder="Write 50–150 words about ONE real moment from school, sport, volunteering, or home...">${esc(input.sapiaAnswers[q.id] || '')}</textarea>
+              <div class="pill-row" id="sapia-notes-${q.id}">
+                ${
+                  evalQ && evalQ.notes.length
+                    ? evalQ.notes.map((n) => `<span class="pill ${evalQ.status}">${esc(n)}</span>`).join('')
+                    : `<span class="pill PASS">Natural voice · Real event · Clear "I" action · Outcome</span>`
+                }
+              </div>
+            </div>
+          `;
+        }).join('')}
+      `;
+    } else if (sim.store.assessmentType === 'coles-eoi') {
+      el.innerHTML = `
+        <p class="stage-intro"><strong>Coles</strong> matches candidates directly from your Expression of Interest (EOI) into an onsite <strong>walkaround group interview</strong>.</p>
+        <div class="option-list">
+          <label class="option-item ${input.colesMultiStore ? 'selected' : ''}">
+            <input type="checkbox" id="chk-coles-multi" ${input.colesMultiStore ? 'checked' : ''} />
+            <span>
+              <span class="option-title">Select BOTH Coles Riverlink and Coles Redbank Plaza in EOI</span>
+              <span class="option-desc">Both sit on the $0.50 Ipswich rail line—doubles matchability without a car.</span>
+            </span>
+          </label>
+        </div>
+      `;
+    } else if (sim.store.assessmentType === 'direct-drop') {
+      el.innerHTML = `
+        <p class="stage-intro"><strong>IGA Walloon (2 Queen St)</strong> skips corporate AI portals—timing your in-person walk-in decides whether the Store Manager sees your resume.</p>
+        <div class="option-list">
+          <label class="option-item ${input.igaDropTiming === 'quiet-midweek' ? 'selected' : ''}">
+            <input type="radio" name="igaDropTiming" value="quiet-midweek" ${input.igaDropTiming === 'quiet-midweek' ? 'checked' : ''} />
+            <span>
+              <span class="option-title">Walk in Tue–Wed 10:00 AM – 2:00 PM (quiet hours) &amp; ask for Store Manager</span>
+              <span class="option-desc">Hands your 1-page resume straight to the decision-maker.</span>
+            </span>
+          </label>
+          <label class="option-item ${input.igaDropTiming === 'online-only' ? 'risk' : ''}">
+            <input type="radio" name="igaDropTiming" value="online-only" ${input.igaDropTiming === 'online-only' ? 'checked' : ''} />
+            <span><span class="option-title">Wait online without walking in locally</span></span>
+          </label>
+          <label class="option-item ${input.igaDropTiming === 'friday-rush' ? 'risk' : ''}">
+            <input type="radio" name="igaDropTiming" value="friday-rush" ${input.igaDropTiming === 'friday-rush' ? 'checked' : ''} />
+            <span><span class="option-title">Drop resume at the register during Friday 5:15 PM peak rush</span></span>
+          </label>
+        </div>
+      `;
+    } else {
+      el.innerHTML = `
+        <p class="stage-intro"><strong>ALDI</strong> screens Junior Store Assistants via your resume + availability, followed by a short phone/one-way video interview and Store Manager meet.</p>
+        <p class="stage-intro">Make sure Step 1 has <strong>Junior Store Assistant</strong> selected and your resume + shift timetable cover peak weekends cleanly.</p>
+      `;
+    }
+  }
+
+  wireInputListeners();
+}
+
+function renderResumeParserHtml(resume) {
+  return `
+    <strong>Live ATS &amp; 10-Second Store Manager Parse (${resume.wordCount} words · Grade: ${resume.grade})</strong>
+    <p class="parser-quote">Manager thinks: ${esc(resume.managerMonologue)}</p>
+    <div class="pill-row">
+      <span class="pill ${resume.hasPhone ? 'PASS' : 'FAIL'}">Mobile: ${resume.hasPhone ? 'Found' : 'Missing'}</span>
+      <span class="pill ${resume.hasEmail && !resume.unprofessionalEmail ? 'PASS' : 'WARN'}">Email: ${resume.hasEmail ? (resume.unprofessionalEmail ? 'Casual' : 'Clean') : 'Missing'}</span>
+      <span class="pill ${resume.negativeLicenseMatches.length === 0 ? 'PASS' : 'WARN'}">License Trap: ${resume.negativeLicenseMatches.length === 0 ? 'Clean' : 'Flagged'}</span>
+      <span class="pill ${resume.hasAvailabilityInResume ? 'PASS' : 'WARN'}">Hours in CV: ${resume.hasAvailabilityInResume ? 'Yes' : 'No'}</span>
+      <span class="pill ${resume.hasTransferableProof ? 'PASS' : 'WARN'}">Real Proof: ${resume.hasTransferableProof ? 'Yes' : 'Thin'}</span>
+    </div>
+  `;
+}
+
+function updateLiveInPlaceMetrics(sim) {
+  const parserEl = document.getElementById('resume-parser-live');
+  if (parserEl) {
+    parserEl.innerHTML = renderResumeParserHtml(sim.resume);
+  }
+  if (sim.sapia && sim.sapia.perQuestion) {
+    for (const q of sim.sapia.perQuestion) {
+      const badge = document.getElementById(`sapia-badge-${q.questionId}`);
+      if (badge) {
+        badge.className = `pill ${q.status}`;
+        badge.textContent = `${q.wordCount}w · ${q.status}`;
+      }
+      const notes = document.getElementById(`sapia-notes-${q.questionId}`);
+      if (notes) {
+        notes.innerHTML = q.notes.length
+          ? q.notes.map((n) => `<span class="pill ${q.status}">${esc(n)}</span>`).join('')
+          : `<span class="pill PASS">Natural voice · Real event · Clear "I" action · Outcome</span>`;
+      }
+    }
+  }
+}
+
+function wireInputListeners() {
+  const selStore = document.getElementById('sel-store');
+  if (selStore) {
+    selStore.addEventListener('change', (e) => {
+      input.storeId = e.target.value;
+      if (input.storeId === 'bws-trap') input.departmentId = 'liquor';
+      else if (input.departmentId === 'liquor') input.departmentId = 'checkout';
+      renderAll();
+    });
+  }
+  const selDept = document.getElementById('sel-dept');
+  if (selDept) selDept.addEventListener('change', (e) => { input.departmentId = e.target.value; renderAll(); });
+
+  const selTiming = document.getElementById('sel-timing');
+  if (selTiming) selTiming.addEventListener('change', (e) => { input.postingTiming = e.target.value; renderAll(); });
+
+  document.querySelectorAll('input[name="transportAnswer"]').forEach((r) =>
+    r.addEventListener('change', (e) => { input.transportAnswer = e.target.value; renderAll(); })
+  );
+  document.querySelectorAll('input[name="aldiListingType"]').forEach((r) =>
+    r.addEventListener('change', (e) => { input.aldiListingType = e.target.value; renderAll(); })
+  );
+  document.querySelectorAll('input[name="igaDropTiming"]').forEach((r) =>
+    r.addEventListener('change', (e) => { input.igaDropTiming = e.target.value; renderAll(); })
+  );
+
+  const bindCheck = (id, key) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('change', (e) => { input[key] = e.target.checked; renderAll(); });
+  };
+  bindCheck('chk-workrights', 'hasWorkRights');
+  bindCheck('chk-voicemail', 'voicemailEnabled');
+  bindCheck('chk-followup', 'quietHourFollowUp');
+  bindCheck('chk-lift', 'hasLiftForOffHours');
+  bindCheck('chk-holidays', 'schoolHolidaysAvailable');
+  bindCheck('chk-sapia-48h', 'completedSapiaIn48h');
+  bindCheck('chk-coles-multi', 'colesMultiStore');
+
+  // Raw resume textarea
+  const resumeTa = document.getElementById('resume-textarea');
+  if (resumeTa) {
+    resumeTa.addEventListener('input', (e) => {
+      input.resumeText = e.target.value;
+      renderAll(true);
+    });
+  }
+  const bindBtn = (id, fn) => {
+    const b = document.getElementById(id);
+    if (b) b.addEventListener('click', fn);
+  };
+  bindBtn('btn-cv-strong', () => { input.resumeText = SAMPLE_RESUMES.strongWalloon17; renderAll(); });
+  bindBtn('btn-cv-weak', () => { input.resumeText = SAMPLE_RESUMES.weakMistake17; renderAll(); });
+  bindBtn('btn-cv-clear', () => { input.resumeText = ''; renderAll(); });
+
+  // Shift clock inputs
+  document.querySelectorAll('.shift-enable').forEach((cb) => {
+    cb.addEventListener('change', (e) => {
+      input.shifts[Number(e.target.dataset.idx)].enabled = e.target.checked;
+      renderAll();
+    });
+  });
+  document.querySelectorAll('.shift-start').forEach((inp) => {
+    inp.addEventListener('change', (e) => {
+      input.shifts[Number(e.target.dataset.idx)].start = e.target.value;
+      renderAll();
+    });
+  });
+  document.querySelectorAll('.shift-end').forEach((inp) => {
+    inp.addEventListener('change', (e) => {
+      input.shifts[Number(e.target.dataset.idx)].end = e.target.value;
+      renderAll();
+    });
+  });
+
+  // Sapia textareas
+  document.querySelectorAll('.sapia-q-input').forEach((ta) => {
+    ta.addEventListener('input', (e) => {
+      input.sapiaAnswers[e.target.dataset.qid] = e.target.value;
+      renderAll(true);
+    });
+  });
+  bindBtn('btn-sapia-strong', () => { input.sapiaAnswers = { ...SAPIA_PRESET_ANSWERS.strong }; renderAll(); });
+  bindBtn('btn-sapia-weak', () => { input.sapiaAnswers = { ...SAPIA_PRESET_ANSWERS.weak }; renderAll(); });
+  bindBtn('btn-sapia-ai', () => { input.sapiaAnswers = { ...SAPIA_PRESET_ANSWERS.aiPasted }; renderAll(); });
+  bindBtn('btn-sapia-clear', () => {
+    input.sapiaAnswers = { 'q1-customer': '', 'q2-teamwork': '', 'q3-mistake': '' };
+    renderAll();
+  });
+}
+
+function renderReplay(sim) {
+  const banner = document.getElementById('outcome-banner');
+  const badgeText =
+    sim.outcome === 'INTERVIEW_INVITE'
+      ? 'OUTCOME: INTERVIEW INVITE'
+      : sim.outcome === 'GHOSTED_IN_POOL'
+      ? 'OUTCOME: GHOSTED / STUCK IN POOL'
+      : 'OUTCOME: AUTO-REJECTED';
+
+  banner.className = `verdict-card ${sim.outcome}`;
+  banner.innerHTML = `
+    <span class="verdict-badge">${badgeText}</span>
+    <h2 class="verdict-headline">${esc(sim.outcomeTitle)}</h2>
+    <p class="verdict-summary">${esc(sim.outcomeNarrative)}</p>
+  `;
+
+  const msgBox = document.getElementById('simulated-msg-box');
+  msgBox.innerHTML = `
+    <p class="sim-msg-label">Simulated Message / Result You Receive</p>
+    <pre class="sim-msg-bubble">${esc(sim.simulatedMessage)}</pre>
+  `;
+
+  const tl = document.getElementById('timeline-container');
+  tl.innerHTML = `
+    <h3 class="section-subhead">14-Day Event Replay — How It Actually Went</h3>
+    <ol class="timeline">
+      ${sim.events
+        .map(
+          (ev) => `
+        <li class="timeline-event ${ev.status}">
+          <div class="event-meta">
+            <span class="event-time">${esc(ev.time)}</span>
+            <span class="event-actor">${esc(ev.actor)} · ${ev.status}</span>
+          </div>
+          <h4 class="event-headline">${esc(ev.headline)}</h4>
+          <p class="event-narrative">${esc(ev.narrative)}</p>
+          ${ev.evidence ? `<div class="event-evidence">${esc(ev.evidence)}</div>` : ''}
+          ${ev.fix ? `<div class="event-fix"><strong>What changes this:</strong> ${esc(ev.fix)}</div>` : ''}
+        </li>
+      `
+        )
+        .join('')}
+    </ol>
+  `;
+
+  const qEl = document.getElementById('queue-container');
+  if (!sim.queueRanking) {
+    qEl.innerHTML = `
+      <h3 class="section-subhead">Store Manager Shortlist Queue</h3>
+      <p class="stage-intro">Your application was stopped before reaching the Store Manager's shortlist queue. Fix the red blocked event above and re-run.</p>
+    `;
+  } else {
+    qEl.innerHTML = `
+      <h3 class="section-subhead">Inside ${esc(sim.store.name)}'s Shortlist Queue (Cut-off: Top ${sim.queueRanking.shortlistCutoff})</h3>
+      <div class="queue-list">
+        ${sim.queueRanking.rankedPool
+          .map(
+            (cand, idx) => `
+          <div class="queue-row ${cand.isUser ? 'is-user' : ''}">
+            <span class="queue-rank">#${idx + 1}</span>
+            <div class="queue-info">
+              <span>${esc(cand.label)}</span>
+              <span class="queue-sub">${esc(cand.wageBand)} · ${esc(cand.availabilityNote)}</span>
+            </div>
+            <span class="queue-pts">${cand.rosterScore} pts</span>
+          </div>
+        `
+          )
+          .join('')}
       </div>
     `;
   }
-
-  const navHtml = `
-    <div class="stage-nav">
-      <button type="button" class="btn" id="btn-prev-stage" ${activeStage === 0 ? 'disabled' : ''}>← Back</button>
-      <span class="meta-chip">Gate ${activeStage + 1} of 5</span>
-      <button type="button" class="btn btn-primary" id="btn-next-stage" ${activeStage === 4 ? 'disabled' : ''}>Next Gate →</button>
-    </div>
-  `;
-
-  container.innerHTML = bodyHtml + navHtml;
-  wireStageListeners();
 }
 
-function wireStageListeners() {
-  const prevBtn = document.getElementById('btn-prev-stage');
-  const nextBtn = document.getElementById('btn-next-stage');
-  if (prevBtn) {
-    prevBtn.addEventListener('click', () => {
-      if (activeStage > 0) {
-        activeStage -= 1;
-        renderAll();
-      }
-    });
-  }
-  if (nextBtn) {
-    nextBtn.addEventListener('click', () => {
-      if (activeStage < 4) {
-        activeStage += 1;
-        renderAll();
-      }
-    });
+function renderHistory() {
+  const tbody = document.getElementById('history-tbody');
+  if (runHistory.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5">Press <strong>Run 14-Day Simulation</strong> to record a run, then tweak your resume, shift hours, or answers to compare before vs. after.</td></tr>`;
+    return;
   }
 
-  // Stage 0 controls
-  const selectStore = document.getElementById('select-store');
-  if (selectStore) {
-    selectStore.addEventListener('change', (e) => {
-      state.storeId = e.target.value;
-      const store = getStoreById(state.storeId);
-      if (store.id === 'bws-trap') {
-        state.departmentId = 'liquor';
-      } else if (state.departmentId === 'liquor') {
-        state.departmentId = 'checkout';
-      }
-      renderAll();
-    });
-  }
-
-  const selectDept = document.getElementById('select-department');
-  if (selectDept) {
-    selectDept.addEventListener('change', (e) => {
-      state.departmentId = e.target.value;
-      renderAll();
-    });
-  }
-
-  const chkWorkRights = document.getElementById('chk-work-rights');
-  if (chkWorkRights) {
-    chkWorkRights.addEventListener('change', (e) => {
-      state.hasWorkRights = e.target.checked;
-      renderAll();
-    });
-  }
-
-  const chkLift = document.getElementById('chk-lift');
-  if (chkLift) {
-    chkLift.addEventListener('change', (e) => {
-      state.hasConfirmedLiftForOffHours = e.target.checked;
-      renderAll();
-    });
-  }
-
-  // Stage 1 controls
-  document.querySelectorAll('input[name="transportAnswer"]').forEach((el) => {
-    el.addEventListener('change', (e) => {
-      state.transportAnswer = e.target.value;
-      renderAll();
-    });
-  });
-
-  document.querySelectorAll('input[name="aldiListingType"]').forEach((el) => {
-    el.addEventListener('change', (e) => {
-      state.aldiListingType = e.target.value;
-      renderAll();
-    });
-  });
-
-  document.querySelectorAll('input[name="applicationChannel"]').forEach((el) => {
-    el.addEventListener('change', (e) => {
-      state.applicationChannel = e.target.value;
-      renderAll();
-    });
-  });
-
-  document.querySelectorAll('.chk-avail').forEach((el) => {
-    el.addEventListener('change', () => {
-      const checked = Array.from(document.querySelectorAll('.chk-avail:checked')).map((c) => c.value);
-      state.availability = checked;
-      renderAll();
-    });
-  });
-
-  // Stage 2 controls
-  document.querySelectorAll('.chk-resume').forEach((el) => {
-    el.addEventListener('change', (e) => {
-      state.resumeChecks[e.target.value] = e.target.checked;
-      renderAll();
-    });
-  });
-
-  // Stage 3 controls (Sapia / Coles / ALDI / IGA)
-  const sapiaTextarea = document.getElementById('sapia-textarea');
-  if (sapiaTextarea) {
-    sapiaTextarea.addEventListener('input', (e) => {
-      state.sapiaText = e.target.value;
-      // Update live metrics & right panel without destroying textarea focus
-      const sim = runSimulation(state);
-      renderTabs(sim);
-      renderVerdictAndAudit(sim);
-      renderComparisonTable();
-      const analysis = analyzeSapiaResponse(state.sapiaText);
-      const wcEl = document.getElementById('sapia-word-count');
-      if (wcEl) wcEl.textContent = String(analysis.wordCount);
-      const pillsEl = document.querySelector('.rubric-pills');
-      if (pillsEl) {
-        const wcStatus =
-          analysis.wordCount === 0 || analysis.wordCount < 45
-            ? 'FAIL'
-            : analysis.wordCount > 180
-            ? 'WARN'
-            : 'PASS';
-        pillsEl.innerHTML = `
-          <span class="rubric-pill ${wcStatus}">Length: ${analysis.wordCount}w</span>
-          <span class="rubric-pill ${analysis.matchedBuzzwords.length === 0 ? 'PASS' : 'FAIL'}">Human Voice</span>
-          <span class="rubric-pill ${analysis.hasSpecificEvent && !analysis.genericOnly ? 'PASS' : 'FAIL'}">Real Event (S)</span>
-          <span class="rubric-pill ${analysis.hasPersonalAction ? 'PASS' : 'WARN'}">"I" Action (A)</span>
-          <span class="rubric-pill ${analysis.hasResult ? 'PASS' : 'WARN'}">Outcome (R)</span>
-        `;
-      }
-    });
-  }
-
-  const bindSampleBtn = (id, text) => {
-    const btn = document.getElementById(id);
-    if (btn) {
-      btn.addEventListener('click', () => {
-        state.sapiaText = text;
-        renderAll();
-      });
-    }
-  };
-  bindSampleBtn('btn-sample-strong', SAPIA_PROMPT.samples.strong);
-  bindSampleBtn('btn-sample-weak', SAPIA_PROMPT.samples.weak);
-  bindSampleBtn('btn-sample-ai', SAPIA_PROMPT.samples.aiBuzzword);
-  bindSampleBtn('btn-sample-clear', '');
-
-  const chkColesMulti = document.getElementById('chk-coles-multi');
-  if (chkColesMulti) {
-    chkColesMulti.addEventListener('change', (e) => {
-      state.colesMultiStore = e.target.checked;
-      renderAll();
-    });
-  }
-
-  const chkColesWalk = document.getElementById('chk-coles-walkaround');
-  if (chkColesWalk) {
-    chkColesWalk.addEventListener('change', (e) => {
-      state.colesWalkaroundReady = e.target.checked;
-      renderAll();
-    });
-  }
-
-  const chkAldiVideo = document.getElementById('chk-aldi-video');
-  if (chkAldiVideo) {
-    chkAldiVideo.addEventListener('change', (e) => {
-      state.aldiVideoReady = e.target.checked;
-      renderAll();
-    });
-  }
-
-  document.querySelectorAll('input[name="igaDropTiming"]').forEach((el) => {
-    el.addEventListener('change', (e) => {
-      state.igaDropTiming = e.target.value;
-      renderAll();
-    });
-  });
-
-  // Stage 4 controls
-  const chkVoicemail = document.getElementById('chk-voicemail');
-  if (chkVoicemail) {
-    chkVoicemail.addEventListener('change', (e) => {
-      state.voicemailReady = e.target.checked;
-      renderAll();
-    });
-  }
-
-  const chkFollowup = document.getElementById('chk-followup');
-  if (chkFollowup) {
-    chkFollowup.addEventListener('change', (e) => {
-      state.followUpInStore = e.target.checked;
-      renderAll();
-    });
-  }
-}
-
-function renderVerdictAndAudit(sim) {
-  const verdictEl = document.getElementById('verdict-banner');
-  const verdictLabel =
-    sim.verdict === 'INTERVIEW_READY'
-      ? 'INTERVIEW-READY'
-      : sim.verdict === 'TALENT_POOL_HOLD'
-      ? 'TALENT POOL HOLD'
-      : 'AUTO-REJECTED';
-
-  verdictEl.className = `verdict-card ${sim.verdict}`;
-  verdictEl.innerHTML = `
-    <span class="verdict-badge">${verdictLabel}</span>
-    <h2 class="verdict-headline">${escapeHtml(sim.verdictHeadline)}</h2>
-    <p class="verdict-summary">${escapeHtml(sim.verdictSummary)}</p>
-  `;
-
-  const intelEl = document.getElementById('store-intel');
-  const store = sim.store;
-  intelEl.innerHTML = `
-    <h3 class="panel-title">${escapeHtml(store.name)}</h3>
-    <div class="intel-meta">
-      <span class="meta-chip">${escapeHtml(store.hub)}</span>
-      <span class="meta-chip">${store.commute.durationMinutes} min · $${store.commute.fareAud.toFixed(2)}</span>
-      <span class="meta-chip"><a href="${escapeHtml(store.portalUrl)}" target="_blank" rel="noopener noreferrer">Official Portal ↗</a></span>
-    </div>
-    <ul class="route-list">
-      ${store.commute.routeSteps.map((step) => `<li>${escapeHtml(step)}</li>`).join('')}
-      <li><strong>Why it fits:</strong> ${escapeHtml(store.whyGoodForWalloon17)}</li>
-    </ul>
-  `;
-
-  const auditEl = document.getElementById('gate-audit');
-  auditEl.innerHTML = sim.gates
+  tbody.innerHTML = runHistory
     .map(
-      (gate) => `
-      <div class="gate-block">
-        <div class="gate-header">
-          <h4 class="gate-title">${escapeHtml(gate.name)}</h4>
-          <span class="gate-tag ${gate.status}">${gate.status}</span>
-        </div>
-        <ul class="rule-items">
-          ${gate.rules
-            .map(
-              (r) => `
-            <li class="rule-item">
-              <div class="rule-head">
-                <span class="rule-code ${r.status}">[${r.status}]</span>
-                <span class="rule-title">${escapeHtml(r.title)}</span>
-              </div>
-              <p class="rule-reason">${escapeHtml(r.reason)}</p>
-              ${r.fix ? `<p class="rule-fix"><strong>Fix:</strong> ${escapeHtml(r.fix)}</p>` : ''}
-            </li>
-          `
-            )
-            .join('')}
-        </ul>
-      </div>
+      (r) => `
+      <tr>
+        <td><strong>Run #${r.runNum}</strong>${r.label ? `<br /><span class="queue-sub">${esc(r.label)}</span>` : ''}</td>
+        <td><strong>${esc(r.storeName)}</strong><br /><span class="queue-sub">${esc(r.deptLabel)}</span></td>
+        <td><span class="verdict-pill ${r.outcome}">${r.outcome.replace(/_/g, ' ')}</span></td>
+        <td>${esc(r.turningPoint)}</td>
+        <td>${esc(r.rankText)}</td>
+      </tr>
     `
     )
     .join('');
 }
 
-function renderComparisonTable() {
-  const rows = compareAllWalloonPaths(state);
-  const tbody = document.getElementById('compare-tbody');
-
-  tbody.innerHTML = rows
-    .map((row) => {
-      const isCurrent = row.store.id === state.storeId;
-      const verdictText =
-        row.verdict === 'INTERVIEW_READY'
-          ? 'INTERVIEW-READY'
-          : row.verdict === 'TALENT_POOL_HOLD'
-          ? `POOL HOLD (${row.totalWarns} warn)`
-          : `REJECTED (${row.totalFails} fail)`;
-
-      const noteHtml = row.firstBlocker
-        ? `<strong>${escapeHtml(row.firstBlocker.title)}</strong><br /><span class="store-cell-sub">${escapeHtml(row.firstBlocker.fix)}</span>`
-        : `<span class="store-cell-sub">${escapeHtml(row.store.whyGoodForWalloon17)}</span>`;
-
-      return `
-        <tr class="${isCurrent ? 'current-row' : ''}">
-          <td>
-            <span class="store-cell-name">${escapeHtml(row.store.name)}</span>
-            <span class="store-cell-sub">${escapeHtml(row.store.address)}</span>
-          </td>
-          <td>
-            <strong>${row.store.commute.durationMinutes} min · $${row.store.commute.fareAud.toFixed(2)}</strong><br />
-            <span class="store-cell-sub">${escapeHtml(row.store.commute.mode)}</span>
-          </td>
-          <td>
-            <span>${escapeHtml(row.store.portalName)}</span>
-          </td>
-          <td>
-            <span class="verdict-pill ${row.verdict}">${verdictText}</span>
-          </td>
-          <td>${noteHtml}</td>
-          <td>
-            <button type="button" class="compare-select-btn" data-store-id="${row.store.id}">
-              ${isCurrent ? 'Inspecting' : 'Simulate →'}
-            </button>
-          </td>
-        </tr>
-      `;
-    })
-    .join('');
-
-  tbody.querySelectorAll('.compare-select-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const targetId = btn.dataset.storeId;
-      state.storeId = targetId;
-      if (targetId === 'bws-trap') {
-        state.departmentId = 'liquor';
-      } else if (state.departmentId === 'liquor') {
-        state.departmentId = 'checkout';
-      }
-      renderAll();
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    });
-  });
-}
-
-function wirePresets() {
-  document.getElementById('preset-optimal').addEventListener('click', () => {
-    state = {
-      ...createDefaultState(),
-      storeId: 'kmart-riverlink',
-      departmentId: 'checkout',
-      sapiaText: SAPIA_PROMPT.samples.strong,
-    };
-    activeStage = 0;
+function wireGlobalButtons() {
+  document.getElementById('btn-run-sim').addEventListener('click', () => {
+    const sim = runHiringSimulation(input);
+    logRun(sim);
     renderAll();
   });
 
-  document.getElementById('preset-local-iga').addEventListener('click', () => {
-    state = {
-      ...createDefaultState(),
-      storeId: 'iga-walloon',
-      departmentId: 'checkout',
-      igaDropTiming: 'quiet-midweek',
-      sapiaText: SAPIA_PROMPT.samples.strong,
-    };
-    activeStage = 3;
-    renderAll();
+  document.getElementById('btn-clear-history').addEventListener('click', () => {
+    runHistory = [];
+    renderHistory();
   });
 
-  document.getElementById('preset-common-mistakes').addEventListener('click', () => {
-    state = {
-      ...createDefaultState(),
-      storeId: 'woolworths-riverlink',
-      departmentId: 'checkout',
-      transportAnswer: 'no-no-car',
-      availability: ['weekday-after-school', 'late-midnight'],
-      resumeChecks: {
-        'commute-clarity': false,
-        'no-negative-license': false,
-        'availability-table': false,
-        'transferable-proof': true,
-        'clean-ats-format': false,
+  const applyPreset = (label, patchFn, tab = 0) => {
+    input = createDefaultSimInput();
+    patchFn(input);
+    activeTab = tab;
+    const sim = runHiringSimulation(input);
+    logRun(sim, label);
+    renderAll();
+  };
+
+  document.getElementById('preset-win-kmart').addEventListener('click', () =>
+    applyPreset('Winning Kmart Run', () => {}, 0)
+  );
+
+  document.getElementById('preset-win-iga').addEventListener('click', () =>
+    applyPreset(
+      'Walkable IGA Walloon',
+      (s) => {
+        s.storeId = 'iga-walloon';
+        s.departmentId = 'checkout';
+        s.igaDropTiming = 'quiet-midweek';
       },
-      sapiaText: SAPIA_PROMPT.samples.weak,
-      followUpInStore: false,
-      voicemailReady: false,
-    };
-    activeStage = 1;
-    renderAll();
-  });
+      3
+    )
+  );
 
-  document.getElementById('preset-legal-trap').addEventListener('click', () => {
-    state = {
-      ...createDefaultState(),
-      storeId: 'woolworths-riverlink',
-      departmentId: 'tobacco-desk',
-      sapiaText: SAPIA_PROMPT.samples.aiBuzzword,
-    };
-    activeStage = 0;
-    renderAll();
-  });
+  document.getElementById('preset-fail-rookie').addEventListener('click', () =>
+    applyPreset(
+      'Rookie Mistakes',
+      (s) => {
+        s.storeId = 'woolworths-riverlink';
+        s.transportAnswer = 'no-no-car';
+        s.resumeText = SAMPLE_RESUMES.weakMistake17;
+        s.sapiaAnswers = { ...SAPIA_PRESET_ANSWERS.weak };
+      },
+      1
+    )
+  );
 
-  document.getElementById('preset-coles-eoi').addEventListener('click', () => {
-    state = {
-      ...createDefaultState(),
-      storeId: 'coles-riverlink',
-      departmentId: 'online-picking',
-      colesMultiStore: true,
-      colesWalkaroundReady: true,
-      sapiaText: SAPIA_PROMPT.samples.strong,
-    };
-    activeStage = 3;
-    renderAll();
-  });
+  document.getElementById('preset-fail-train').addEventListener('click', () =>
+    applyPreset(
+      'Walloon Train Clash',
+      (s) => {
+        s.storeId = 'woolworths-riverlink';
+        s.departmentId = 'fresh';
+        s.shifts = createDefaultShifts().map((sh) =>
+          sh.day === 'Sat' ? { ...sh, enabled: true, start: '05:30', end: '13:00' } : sh
+        );
+      },
+      2
+    )
+  );
+
+  document.getElementById('preset-fail-sapia-ai').addEventListener('click', () =>
+    applyPreset(
+      'AI-Pasted Sapia',
+      (s) => {
+        s.storeId = 'kmart-riverlink';
+        s.sapiaAnswers = { ...SAPIA_PRESET_ANSWERS.aiPasted };
+      },
+      3
+    )
+  );
+
+  document.getElementById('preset-fail-voicemail').addEventListener('click', () =>
+    applyPreset(
+      'Missed Call (No Voicemail)',
+      (s) => {
+        s.storeId = 'kmart-riverlink';
+        s.voicemailEnabled = false;
+      },
+      0
+    )
+  );
 }
 
-wirePresets();
+wireGlobalButtons();
+const initialSim = runHiringSimulation(input);
+logRun(initialSim, 'Initial Run');
 renderAll();

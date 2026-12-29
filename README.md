@@ -1,26 +1,21 @@
 # Interviewme
 
-A deterministic, real-world retail application simulator built for a **17-year-old without a driver's license living in Walloon, QLD (4306)**.
+A **14-day discrete-event retail application simulator** built specifically for a **17-year-old without a driver's license living in Walloon, QLD (4306)**.
 
-Instead of generating fake applicant data or guessed percentages, **Interviewme** simulates the exact real screening gates used by Walloon and Ipswich retail employers—local transit limits, Queensland age laws, ATS knockout questions, peak shift availability, 10-second resume scans, and Sapia.ai / Coles EOI / ALDI / IGA screening rules—so you can see why applications get auto-rejected and the best path to land an interview.
+Instead of checklists or fake generated statistics, you put in **what you are actually applying with**—your real pasted resume text, your real weekly shift clock times, and your real written Sapia chat answers—and run a **Day 0 → Day 14 replay** showing exactly how your application goes inside real local retail hiring systems.
 
-## What's Inside
+## How the Simulation Works
 
-- **`index.html`, `styles.css`, `src/app.js`** — Interactive 5-gate retail application simulator with live verdict tracking, Sapia chat rubric checker, and a full comparison table across 8 real local stores.
-- **`src/data/walloonRetailData.js`** — Verified Walloon Station T1 rail routes ($0.50 flat Translink fares), Riverlink / Booval Fair / IGA Walloon store details, QLD legal rules, and official portal flows.
-- **`src/engine/simulatorEngine.js`** — Deterministic rule engine (zero random numbers, zero synthetic data).
-- **`RESEARCH.md`** — Primary-source research notes backing every rule in the simulator.
-- **`tests/simulator.test.js`** — Automated Node.js tests covering legal knockouts, transit clashes, ATS traps, and Sapia chat scoring.
+1. **Raw Resume Text Parser (`src/engine/resumeParser.js`)** — Parses your actual pasted text (not checkboxes): checks mobile/email parsing, detects self-sabotaging phrases like `"no driver's license"`, checks whether you reassured Ipswich managers about Walloon's 13-minute train line, and outputs a 10-second Store Manager scan.
+2. **Real Walloon Station T1 Train Clock (`src/engine/transitSimulator.js`)** — Tests every shift start and finish time you enter against Queensland Rail's real hourly Walloon departures (`:13` outbound to Ipswich, `:34 → :47` back to Walloon, \$0.50 flat fare) plus the 14-minute Riverlink walk. Flags impossible early opens or stranded late finishes down to the minute.
+3. **Sapia.ai 3-Question HEXACO & STAR Evaluator (`src/engine/sapiaSimulator.js`)** — Scores your typed answers to 3 real-style behavioural prompts on word count (50–150w), real-event specificity, personal `"I"` actions, outcomes, HEXACO retail signals, 48-hour expiry, and AI-buzzword flagging.
+4. **14-Day Discrete-Event Hiring Replay & Competing Shortlist (`src/engine/hiringSimulation.js`)** — Plays out Day 0 → Day 14 step by step across the ATS knockout filter, Walloon train clock, portal assessment, the store's competing candidate queue (showing how your 60% MA000004 junior wage fit + peak shifts rank against other applicants), school-hour phone callback/voicemail, and quiet-hour store visits. Saves every run so you can edit one thing and compare **Before vs. After**.
 
-## How to Run Locally
+## Run Locally
 
-1. Open a terminal inside the `Interviewme` folder.
-2. Run the automated rule tests:
-   ```bash
-   npm test
-   ```
-3. Start the simulator in your browser:
-   ```bash
-   npm run serve
-   ```
-4. Open `http://localhost:4173` in your browser.
+```bash
+npm test
+npm run serve
+```
+
+Then open `http://localhost:4173`. Primary-source research backing every rule is in [RESEARCH.md](RESEARCH.md).
