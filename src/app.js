@@ -1,22 +1,22 @@
 import { STORES, DEPARTMENTS } from './data/walloonRetailData.js';
-import { SAPIA_QUESTIONS, SAPIA_PRESET_ANSWERS } from './engine/sapiaSimulator.js';
-import {
-  SAMPLE_RESUMES,
-  createDefaultShifts,
-  createDefaultSimInput,
-  runHiringSimulation,
-} from './engine/hiringSimulation.js';
+import { LIVE_AGENT_EXPERIMENT } from './data/liveAgentExperiment.js';
+import { parseResumeText } from './engine/resumeParser.js';
+import { SAPIA_QUESTIONS, SAPIA_PRESET_ANSWERS, evaluateSapiaInterview } from './engine/sapiaSimulator.js';
+import { SAMPLE_RESUMES, createDefaultSimInput } from './engine/defaults.js';
+import { runHardPhysicsCheck, runLiveMultiAgentSimulation } from './agents/multiAgentRunner.js';
 
 const INPUT_TABS = [
   { id: 0, label: 'Store & Setup' },
   { id: 1, label: 'Your Resume' },
   { id: 2, label: 'Shift Clock' },
-  { id: 3, label: 'Portal Answers' },
+  { id: 3, label: 'Sapia / Portal' },
 ];
 
 let input = createDefaultSimInput();
 let activeTab = 0;
-let runHistory = [];
+let liveAgentResult = null;
+let liveAgentError = null;
+let isRunningAgents = false;
 
 function esc(str) {
   return String(str ?? '')
@@ -27,65 +27,47 @@ function esc(str) {
     .replace(/'/g, '&#39;');
 }
 
-function getTabStatuses(sim) {
-  // Tab 0: Store & Setup
-  const tab0Blocked = sim.events.some((e) => e.actor === 'Portal Knockout Filter' && e.status === 'BLOCKED');
-  const tab0 = tab0Blocked ? 'FAIL' : !input.voicemailEnabled ? 'WARN' : 'PASS';
-
-  // Tab 1: Resume
-  const tab1 = sim.resume.grade === 'FAIL' ? 'FAIL' : sim.resume.grade === 'STRONG' ? 'PASS' : 'WARN';
-
-  // Tab 2: Shift Clock
-  const tab2 =
-    sim.timetable.results.length === 0 || sim.timetable.failedShifts.length > 0
-      ? 'FAIL'
-      : sim.timetable.peakHits < 2 || sim.timetable.warnShifts.length > 0
-      ? 'WARN'
-      : 'PASS';
-
-  // Tab 3: Portal Answers
-  let tab3 = 'PASS';
-  if (sim.store.assessmentType === 'sapia') {
-    tab3 = sim.sapia.status;
-  } else if (sim.store.assessmentType === 'direct-drop') {
-    tab3 = input.igaDropTiming === 'quiet-midweek' ? 'PASS' : input.igaDropTiming === 'friday-rush' ? 'FAIL' : 'WARN';
-  } else if (sim.store.assessmentType === 'coles-eoi') {
-    tab3 = input.colesMultiStore ? 'PASS' : 'WARN';
-  }
-
-  return [tab0, tab1, tab2, tab3];
-}
-
-function logRun(sim, label = null) {
-  const runNum = runHistory.length + 1;
-  runHistory.unshift({
-    runNum,
-    label,
-    storeName: sim.store.name,
-    deptLabel: sim.dept.label,
-    outcome: sim.outcome,
-    turningPoint: sim.turningPoint,
-    rankText: sim.queueRanking
-      ? `#${sim.queueRanking.myRank} of ${sim.queueRanking.totalInCohort}${sim.queueRanking.rescuedByFollowUp ? ' (rescued by walk-in)' : ''}`
-      : 'Stopped before shortlist',
-  });
-  if (runHistory.length > 10) runHistory.pop();
+function computePhysicsBundle() {
+  const physics = runHardPhysicsCheck(input);
+  const resume = parseResumeText(input.resumeText, physics.store);
+  const sapia = physics.store.assessmentType === 'sapia'
+    ? evaluateSapiaInterview(input.sapiaAnswers, input.completedSapiaIn48h)
+    : null;
+  return { physics, resume, sapia };
 }
 
 function renderAll(preserveFocus = false) {
-  const sim = runHiringSimulation(input);
-  renderTabs(sim);
+  const bundle = computePhysicsBundle();
+  renderTabs(bundle);
   if (!preserveFocus) {
-    renderInputPanel(sim);
+    renderInputPanel(bundle);
   } else {
-    updateLiveInPlaceMetrics(sim);
+    updateInPlaceMetrics(bundle);
   }
-  renderReplay(sim);
-  renderHistory();
+  renderLiveAgentOutput();
+  renderHardPhysics(bundle);
 }
 
-function renderTabs(sim) {
-  const statuses = getTabStatuses(sim);
+function renderTabs({ physics, resume, sapia }) {
+  const tab0 = physics.legalFlags.some((f) => !f.startsWith('WALLOON_T1') && !f.startsWith('SAPIA_48H'))
+    ? 'FAIL'
+    : !input.voicemailEnabled
+    ? 'WARN'
+    : 'PASS';
+  const tab1 = resume.grade === 'FAIL' ? 'FAIL' : resume.grade === 'STRONG' ? 'PASS' : 'WARN';
+  const tab2 =
+    physics.transitReport.results.length === 0 || physics.transitReport.failedShifts.length > 0
+      ? 'FAIL'
+      : physics.transitReport.peakHits < 2 || physics.transitReport.warnShifts.length > 0
+      ? 'WARN'
+      : 'PASS';
+  let tab3 = 'PASS';
+  if (sapia) tab3 = sapia.status;
+  else if (physics.store.assessmentType === 'direct-drop') {
+    tab3 = input.igaDropTiming === 'quiet-midweek' ? 'PASS' : input.igaDropTiming === 'friday-rush' ? 'FAIL' : 'WARN';
+  }
+
+  const statuses = [tab0, tab1, tab2, tab3];
   const el = document.getElementById('input-tabs');
   el.innerHTML = INPUT_TABS.map(
     (tab, idx) => `
@@ -107,13 +89,12 @@ function renderTabs(sim) {
   });
 }
 
-function renderInputPanel(sim) {
+function renderInputPanel({ physics, resume, sapia }) {
   const el = document.getElementById('input-panel');
 
   if (activeTab === 0) {
     el.innerHTML = `
-      <p class="stage-intro">Pick the real Walloon / Ipswich store and role you are applying for, plus how you answer the portal's setup questions.</p>
-
+      <p class="stage-intro">Choose the real Walloon / Ipswich store and role. Hard QLD statutory rules and portal knockouts are fed straight to the AI agents.</p>
       <div class="field-group">
         <label class="field-label" for="sel-store">Target Retail Store</label>
         <select id="sel-store">
@@ -123,41 +104,32 @@ function renderInputPanel(sim) {
           ).join('')}
         </select>
       </div>
-
       <div class="field-group">
-        <label class="field-label" for="sel-dept">Department / Job Title Applied For</label>
+        <label class="field-label" for="sel-dept">Department / Role Applied For</label>
         <select id="sel-dept">
           ${DEPARTMENTS.map(
             (d) => `<option value="${d.id}" ${d.id === input.departmentId ? 'selected' : ''}>${esc(d.label)}</option>`
           ).join('')}
         </select>
       </div>
-
       <div class="field-group">
         <span class="field-label">Portal Question: "Do you have reliable transport to get to shifts?"</span>
         <div class="option-list">
           <label class="option-item ${input.transportAnswer === 'yes-public-transport' ? 'selected' : ''}">
-            <input type="radio" name="transportAnswer" id="opt-transport-yes" value="yes-public-transport" ${input.transportAnswer === 'yes-public-transport' ? 'checked' : ''} />
-            <span>
-              <span class="option-title">Yes (backed by Walloon T1 train / walking)</span>
-              <span class="option-desc">Clears ATS filter truthfully when your shift hours fit the train timetable.</span>
-            </span>
+            <input type="radio" name="transportAnswer" value="yes-public-transport" ${input.transportAnswer === 'yes-public-transport' ? 'checked' : ''} />
+            <span><span class="option-title">Yes (backed by Walloon T1 train / walking)</span></span>
           </label>
           <label class="option-item ${input.transportAnswer === 'no-no-car' ? 'risk' : ''}">
-            <input type="radio" name="transportAnswer" id="opt-transport-no" value="no-no-car" ${input.transportAnswer === 'no-no-car' ? 'checked' : ''} />
-            <span>
-              <span class="option-title">No (clicked No because I have no car/license)</span>
-              <span class="option-desc">Triggers an instant automated portal knockout.</span>
-            </span>
+            <input type="radio" name="transportAnswer" value="no-no-car" ${input.transportAnswer === 'no-no-car' ? 'checked' : ''} />
+            <span><span class="option-title">No (clicked No because I don't own a car)</span></span>
           </label>
         </div>
       </div>
-
       ${
-        sim.store.agePolicy.juniorListingRequired
+        physics.store.agePolicy.juniorListingRequired
           ? `
         <div class="field-group">
-          <span class="field-label">ALDI Job Ad Selected</span>
+          <span class="field-label">ALDI Job Listing Selected</span>
           <div class="option-list">
             <label class="option-item ${input.aldiListingType === 'junior' ? 'selected' : ''}">
               <input type="radio" name="aldiListingType" value="junior" ${input.aldiListingType === 'junior' ? 'checked' : ''} />
@@ -165,31 +137,15 @@ function renderInputPanel(sim) {
             </label>
             <label class="option-item ${input.aldiListingType === 'adult' ? 'risk' : ''}">
               <input type="radio" name="aldiListingType" value="adult" ${input.aldiListingType === 'adult' ? 'checked' : ''} />
-              <span><span class="option-title">Standard Store Assistant (Adult flat rate)</span></span>
+              <span><span class="option-title">Standard Store Assistant (Adult)</span></span>
             </label>
           </div>
         </div>
       `
           : ''
       }
-
-      ${
-        sim.store.id !== 'iga-walloon'
-          ? `
-        <div class="field-group">
-          <label class="field-label" for="sel-timing">When Are You Applying?</label>
-          <select id="sel-timing">
-            <option value="day-1-live" ${input.postingTiming === 'day-1-live' ? 'selected' : ''}>Day 1 of a live store job ad (fresh shortlist)</option>
-            <option value="day-12-late" ${input.postingTiming === 'day-12-late' ? 'selected' : ''}>Day 12 of an old ad (shortlist nearly full)</option>
-            <option value="cold-eoi" ${input.postingTiming === 'cold-eoi' ? 'selected' : ''}>General Expression of Interest (EOI) talent pool</option>
-          </select>
-        </div>
-      `
-          : ''
-      }
-
       <div class="field-group">
-        <span class="field-label">Real-Life Practical Details</span>
+        <span class="field-label">Practical Setup</span>
         <div class="option-list">
           <label class="option-item ${input.hasWorkRights ? 'selected' : ''}">
             <input type="checkbox" id="chk-workrights" ${input.hasWorkRights ? 'checked' : ''} />
@@ -197,91 +153,61 @@ function renderInputPanel(sim) {
           </label>
           <label class="option-item ${input.voicemailEnabled ? 'selected' : ''}">
             <input type="checkbox" id="chk-voicemail" ${input.voicemailEnabled ? 'checked' : ''} />
-            <span>
-              <span class="option-title">Polite voicemail enabled on my mobile (for school-hour callbacks)</span>
-              <span class="option-desc">Managers often call once at 1–2 PM while you are in class.</span>
-            </span>
+            <span><span class="option-title">Polite voicemail enabled on mobile (catches school-hour manager calls)</span></span>
           </label>
-          ${
-            sim.store.id !== 'iga-walloon'
-              ? `
-            <label class="option-item ${input.quietHourFollowUp ? 'selected' : ''}">
-              <input type="checkbox" id="chk-followup" ${input.quietHourFollowUp ? 'checked' : ''} />
-              <span>
-                <span class="option-title">Visit the store during quiet hours (Tue–Wed 10am–2pm) with online Application ID</span>
-                <span class="option-desc">Can rescue a borderline Talent Pool ranking (#3 → callback list).</span>
-              </span>
-            </label>
-          `
-              : ''
-          }
+          <label class="option-item ${input.quietHourFollowUp ? 'selected' : ''}">
+            <input type="checkbox" id="chk-followup" ${input.quietHourFollowUp ? 'checked' : ''} />
+            <span><span class="option-title">Polite &lt;20-second quiet-hour store visit (Tue–Wed 10am–2pm or Wed 3:45pm)</span></span>
+          </label>
           <label class="option-item ${input.hasLiftForOffHours ? 'selected' : ''}">
             <input type="checkbox" id="chk-lift" ${input.hasLiftForOffHours ? 'checked' : ''} />
-            <span><span class="option-title">I have a guaranteed family car lift for 5am opens / midnight closes</span></span>
+            <span><span class="option-title">Confirmed family car lift for 5am opens / midnight closes / QR trackwork</span></span>
           </label>
         </div>
       </div>
     `;
   } else if (activeTab === 1) {
     el.innerHTML = `
-      <p class="stage-intro">
-        Paste or edit <strong>your actual resume text</strong> below. The simulator parses your raw words—just like an ATS and a busy Store Manager doing a 10-second scan.
-      </p>
-
+      <p class="stage-intro">Paste or edit your actual resume text. Both the deterministic pre-flight parser and the live Store Manager Agent read these exact words.</p>
       <div class="sample-actions">
-        <button type="button" class="btn btn-sm" id="btn-cv-strong">Load Strong Walloon 17yo CV</button>
-        <button type="button" class="btn btn-sm" id="btn-cv-weak">Load Rookie Mistake CV</button>
+        <button type="button" class="btn btn-sm" id="btn-cv-jordan">Load Jordan's Agent-Winning CV</button>
+        <button type="button" class="btn btn-sm" id="btn-cv-liam">Load Liam's Uncoached CV</button>
         <button type="button" class="btn btn-sm" id="btn-cv-clear">Clear &amp; Paste My Own</button>
       </div>
-
       <div class="field-group">
         <label class="field-label" for="resume-textarea">Raw Resume Text</label>
-        <textarea id="resume-textarea" class="resume-editor" placeholder="Paste your actual resume text here...">${esc(input.resumeText)}</textarea>
+        <textarea id="resume-textarea" class="resume-editor">${esc(input.resumeText)}</textarea>
       </div>
-
-      <div class="parser-box" id="resume-parser-live">
-        ${renderResumeParserHtml(sim.resume)}
-      </div>
+      <div class="parser-box" id="resume-parser-live">${renderResumeQuickChecks(resume)}</div>
     `;
   } else if (activeTab === 2) {
     el.innerHTML = `
-      <p class="stage-intro">
-        Set your <strong>real weekly availability clock times</strong>. Every ticked day is tested against Walloon Station's real hourly T1 train times (<code>:13</code> outbound to Ipswich, <code>:34 → :47</code> back to Walloon) and store peak demand.
-      </p>
-
+      <p class="stage-intro">Enter your real shift start/end times. Tested against Walloon Station's real hourly T1 train clock (<code>:13</code> outbound → <code>:40</code> Riverlink; <code>:34 → :47</code> back to Walloon). Note: after a 3:00pm school bell, <code>4:45pm</code> weekday starts avoid missing the 3:13pm train.</p>
       <div class="field-group">
         <label class="option-item ${input.schoolHolidaysAvailable ? 'selected' : ''}">
           <input type="checkbox" id="chk-holidays" ${input.schoolHolidaysAvailable ? 'checked' : ''} />
-          <span>
-            <span class="option-title">Available full weekdays during Queensland school holidays</span>
-            <span class="option-desc">Major advantage for casual junior rosters.</span>
-          </span>
+          <span><span class="option-title">Available 7 days during Queensland school holidays</span></span>
         </label>
       </div>
-
       <div class="shift-rows">
         ${input.shifts
           .map((shift, idx) => {
-            const simShift = sim.timetable.results.find((r) => r.id === shift.id);
+            const simShift = physics.transitReport.results.find((r) => r.id === shift.id);
             const cls = shift.enabled && simShift ? simShift.status : '';
             return `
               <div class="shift-row ${cls}">
                 <div class="shift-top">
                   <label class="shift-day-toggle">
-                    <input type="checkbox" class="shift-enable" data-idx="${idx}" id="shift-en-${shift.id}" ${shift.enabled ? 'checked' : ''} />
+                    <input type="checkbox" class="shift-enable" data-idx="${idx}" ${shift.enabled ? 'checked' : ''} />
                     <span>${shift.day}</span>
                   </label>
                   <div class="shift-times">
-                    <input type="time" class="shift-start" data-idx="${idx}" id="shift-start-${shift.id}" value="${shift.start}" ${shift.enabled ? '' : 'disabled'} />
+                    <input type="time" class="shift-start" data-idx="${idx}" value="${shift.start}" ${shift.enabled ? '' : 'disabled'} />
                     <span>to</span>
-                    <input type="time" class="shift-end" data-idx="${idx}" id="shift-end-${shift.id}" value="${shift.end}" ${shift.enabled ? '' : 'disabled'} />
+                    <input type="time" class="shift-end" data-idx="${idx}" value="${shift.end}" ${shift.enabled ? '' : 'disabled'} />
                   </div>
                 </div>
-                ${
-                  shift.enabled && simShift
-                    ? `<p class="shift-commute-note">[${simShift.status}] ${esc(simShift.summary)}</p>`
-                    : ''
-                }
+                ${shift.enabled && simShift ? `<p class="shift-commute-note">[${simShift.status}] ${esc(simShift.summary)}</p>` : ''}
               </div>
             `;
           })
@@ -289,91 +215,58 @@ function renderInputPanel(sim) {
       </div>
     `;
   } else {
-    // Tab 3: Portal-Specific Answers
-    if (sim.store.assessmentType === 'sapia') {
+    if (physics.store.assessmentType === 'sapia') {
       el.innerHTML = `
-        <p class="stage-intro">
-          <strong>${esc(sim.store.brand)}</strong> sends a <strong>Sapia.ai</strong> written chat interview right after you apply (48-hour expiry). Type your actual responses to these 3 behavioural prompts—scored live on STAR depth, HEXACO retail traits, word count (50–150w), and AI-buzzword detection.
-        </p>
-
+        <p class="stage-intro">Type your real answers to 3 Sapia.ai-style prompts. The live ATS/Sapia Agent evaluates your exact wording for authentic voice, STAR depth, and HEXACO retail traits.</p>
         <div class="field-group">
           <label class="option-item ${input.completedSapiaIn48h ? 'selected' : 'risk'}">
             <input type="checkbox" id="chk-sapia-48h" ${input.completedSapiaIn48h ? 'checked' : ''} />
-            <span>
-              <span class="option-title">Completed Sapia chat link within the 48-hour deadline</span>
-              <span class="option-desc">Uncheck to simulate missing the email in your spam folder.</span>
-            </span>
+            <span><span class="option-title">Completed Sapia link within the 48-hour expiry window</span></span>
           </label>
         </div>
-
         <div class="sample-actions">
-          <button type="button" class="btn btn-sm" id="btn-sapia-strong">Load Strong 17yo Answers</button>
+          <button type="button" class="btn btn-sm" id="btn-sapia-strong">Load Jordan's Natural STAR Answers</button>
           <button type="button" class="btn btn-sm" id="btn-sapia-weak">Load Short Generic Answers</button>
-          <button type="button" class="btn btn-sm" id="btn-sapia-ai">Load AI-Pasted Answers (Flagged)</button>
-          <button type="button" class="btn btn-sm" id="btn-sapia-clear">Clear &amp; Type My Own</button>
+          <button type="button" class="btn btn-sm" id="btn-sapia-ai">Load AI-Buzzword Answers</button>
+          <button type="button" class="btn btn-sm" id="btn-sapia-clear">Clear &amp; Write My Own</button>
         </div>
-
         ${SAPIA_QUESTIONS.map((q) => {
-          const evalQ = sim.sapia?.perQuestion.find((p) => p.questionId === q.id);
-          const badgeCls = evalQ ? evalQ.status : 'WARN';
-          const wc = evalQ ? evalQ.wordCount : 0;
+          const ev = sapia?.perQuestion.find((p) => p.questionId === q.id);
+          const wc = ev ? ev.wordCount : 0;
+          const st = ev ? ev.status : 'WARN';
           return `
             <div class="sapia-q-card">
               <div class="sapia-q-head">
                 <span class="sapia-q-label">${esc(q.label)}</span>
-                <span class="pill ${badgeCls}" id="sapia-badge-${q.id}">${wc}w · ${badgeCls}</span>
+                <span class="pill ${st}" id="sapia-badge-${q.id}">${wc}w · ${st}</span>
               </div>
               <p class="sapia-q-prompt">"${esc(q.prompt)}"</p>
-              <textarea class="sapia-editor sapia-q-input" id="sapia-in-${q.id}" data-qid="${q.id}" placeholder="Write 50–150 words about ONE real moment from school, sport, volunteering, or home...">${esc(input.sapiaAnswers[q.id] || '')}</textarea>
-              <div class="pill-row" id="sapia-notes-${q.id}">
-                ${
-                  evalQ && evalQ.notes.length
-                    ? evalQ.notes.map((n) => `<span class="pill ${evalQ.status}">${esc(n)}</span>`).join('')
-                    : `<span class="pill PASS">Natural voice · Real event · Clear "I" action · Outcome</span>`
-                }
-              </div>
+              <textarea class="sapia-editor sapia-q-input" data-qid="${q.id}">${esc(input.sapiaAnswers[q.id] || '')}</textarea>
             </div>
           `;
         }).join('')}
       `;
-    } else if (sim.store.assessmentType === 'coles-eoi') {
+    } else if (physics.store.assessmentType === 'direct-drop') {
       el.innerHTML = `
-        <p class="stage-intro"><strong>Coles</strong> matches candidates directly from your Expression of Interest (EOI) into an onsite <strong>walkaround group interview</strong>.</p>
-        <div class="option-list">
-          <label class="option-item ${input.colesMultiStore ? 'selected' : ''}">
-            <input type="checkbox" id="chk-coles-multi" ${input.colesMultiStore ? 'checked' : ''} />
-            <span>
-              <span class="option-title">Select BOTH Coles Riverlink and Coles Redbank Plaza in EOI</span>
-              <span class="option-desc">Both sit on the $0.50 Ipswich rail line—doubles matchability without a car.</span>
-            </span>
-          </label>
-        </div>
-      `;
-    } else if (sim.store.assessmentType === 'direct-drop') {
-      el.innerHTML = `
-        <p class="stage-intro"><strong>IGA Walloon (2 Queen St)</strong> skips corporate AI portals—timing your in-person walk-in decides whether the Store Manager sees your resume.</p>
+        <p class="stage-intro"><strong>IGA Walloon (2 Queen St)</strong> skips corporate AI portals. Choose when and how you walk in.</p>
         <div class="option-list">
           <label class="option-item ${input.igaDropTiming === 'quiet-midweek' ? 'selected' : ''}">
             <input type="radio" name="igaDropTiming" value="quiet-midweek" ${input.igaDropTiming === 'quiet-midweek' ? 'checked' : ''} />
-            <span>
-              <span class="option-title">Walk in Tue–Wed 10:00 AM – 2:00 PM (quiet hours) &amp; ask for Store Manager</span>
-              <span class="option-desc">Hands your 1-page resume straight to the decision-maker.</span>
-            </span>
-          </label>
-          <label class="option-item ${input.igaDropTiming === 'online-only' ? 'risk' : ''}">
-            <input type="radio" name="igaDropTiming" value="online-only" ${input.igaDropTiming === 'online-only' ? 'checked' : ''} />
-            <span><span class="option-title">Wait online without walking in locally</span></span>
+            <span><span class="option-title">Tuesday 10:15am quiet-hour walk-in (alone, neat clothes, 20-sec pitch)</span></span>
           </label>
           <label class="option-item ${input.igaDropTiming === 'friday-rush' ? 'risk' : ''}">
             <input type="radio" name="igaDropTiming" value="friday-rush" ${input.igaDropTiming === 'friday-rush' ? 'checked' : ''} />
-            <span><span class="option-title">Drop resume at the register during Friday 5:15 PM peak rush</span></span>
+            <span><span class="option-title">Friday 5:15pm peak dinner rush drop-off</span></span>
+          </label>
+          <label class="option-item ${input.igaDropTiming === 'online-only' ? 'risk' : ''}">
+            <input type="radio" name="igaDropTiming" value="online-only" ${input.igaDropTiming === 'online-only' ? 'checked' : ''} />
+            <span><span class="option-title">Wait online only (never walk in)</span></span>
           </label>
         </div>
       `;
     } else {
       el.innerHTML = `
-        <p class="stage-intro"><strong>ALDI</strong> screens Junior Store Assistants via your resume + availability, followed by a short phone/one-way video interview and Store Manager meet.</p>
-        <p class="stage-intro">Make sure Step 1 has <strong>Junior Store Assistant</strong> selected and your resume + shift timetable cover peak weekends cleanly.</p>
+        <p class="stage-intro">This store uses ${esc(physics.store.portalName)}. Run the Live Multi-Agent Simulation below to let the ATS Agent and ${esc(physics.store.name)} Store Manager Agent evaluate your raw resume and shift timetable.</p>
       `;
     }
   }
@@ -381,40 +274,183 @@ function renderInputPanel(sim) {
   wireInputListeners();
 }
 
-function renderResumeParserHtml(resume) {
+function renderResumeQuickChecks(resume) {
   return `
-    <strong>Live ATS &amp; 10-Second Store Manager Parse (${resume.wordCount} words · Grade: ${resume.grade})</strong>
-    <p class="parser-quote">Manager thinks: ${esc(resume.managerMonologue)}</p>
+    <strong>Raw Resume Hygiene Check (${resume.wordCount} words)</strong>
     <div class="pill-row">
       <span class="pill ${resume.hasPhone ? 'PASS' : 'FAIL'}">Mobile: ${resume.hasPhone ? 'Found' : 'Missing'}</span>
-      <span class="pill ${resume.hasEmail && !resume.unprofessionalEmail ? 'PASS' : 'WARN'}">Email: ${resume.hasEmail ? (resume.unprofessionalEmail ? 'Casual' : 'Clean') : 'Missing'}</span>
-      <span class="pill ${resume.negativeLicenseMatches.length === 0 ? 'PASS' : 'WARN'}">License Trap: ${resume.negativeLicenseMatches.length === 0 ? 'Clean' : 'Flagged'}</span>
+      <span class="pill ${resume.hasEmail ? 'PASS' : 'FAIL'}">Email: ${resume.hasEmail ? 'Found' : 'Missing'}</span>
+      <span class="pill ${resume.negativeLicenseMatches.length === 0 ? 'PASS' : 'WARN'}">Self-Sabotage License Line: ${resume.negativeLicenseMatches.length === 0 ? 'None' : 'Found'}</span>
       <span class="pill ${resume.hasAvailabilityInResume ? 'PASS' : 'WARN'}">Hours in CV: ${resume.hasAvailabilityInResume ? 'Yes' : 'No'}</span>
-      <span class="pill ${resume.hasTransferableProof ? 'PASS' : 'WARN'}">Real Proof: ${resume.hasTransferableProof ? 'Yes' : 'Thin'}</span>
     </div>
   `;
 }
 
-function updateLiveInPlaceMetrics(sim) {
-  const parserEl = document.getElementById('resume-parser-live');
-  if (parserEl) {
-    parserEl.innerHTML = renderResumeParserHtml(sim.resume);
-  }
-  if (sim.sapia && sim.sapia.perQuestion) {
-    for (const q of sim.sapia.perQuestion) {
-      const badge = document.getElementById(`sapia-badge-${q.questionId}`);
-      if (badge) {
-        badge.className = `pill ${q.status}`;
-        badge.textContent = `${q.wordCount}w · ${q.status}`;
-      }
-      const notes = document.getElementById(`sapia-notes-${q.questionId}`);
-      if (notes) {
-        notes.innerHTML = q.notes.length
-          ? q.notes.map((n) => `<span class="pill ${q.status}">${esc(n)}</span>`).join('')
-          : `<span class="pill PASS">Natural voice · Real event · Clear "I" action · Outcome</span>`;
+function updateInPlaceMetrics({ resume, sapia }) {
+  const pEl = document.getElementById('resume-parser-live');
+  if (pEl) pEl.innerHTML = renderResumeQuickChecks(resume);
+  if (sapia && sapia.perQuestion) {
+    for (const q of sapia.perQuestion) {
+      const b = document.getElementById(`sapia-badge-${q.questionId}`);
+      if (b) {
+        b.className = `pill ${q.status}`;
+        b.textContent = `${q.wordCount}w · ${q.status}`;
       }
     }
   }
+}
+
+function renderLiveAgentOutput() {
+  const el = document.getElementById('live-agent-output');
+
+  if (isRunningAgents) {
+    el.innerHTML = `
+      <div class="agent-card">
+        <span class="verdict-badge" style="background:var(--brand)">AGENTS RUNNING LIVE</span>
+        <h2 class="verdict-headline">Independent AI Agents Are Reviewing Your Application...</h2>
+        <p class="verdict-summary">Agent 1 (ATS &amp; Sapia Screener) and Agent 2 (Skeptical Queensland Store Manager) are reading your raw words and Walloon train report right now.</p>
+      </div>
+    `;
+    return;
+  }
+
+  if (liveAgentError) {
+    el.innerHTML = `
+      <div class="agent-card AUTO_REJECTED">
+        <span class="verdict-badge">AGENT RUN ERROR</span>
+        <h2 class="verdict-headline">Could Not Reach LLM Agent API</h2>
+        <p class="verdict-summary">${esc(liveAgentError)}</p>
+      </div>
+    `;
+    return;
+  }
+
+  if (!liveAgentResult) {
+    el.innerHTML = `
+      <div class="agent-card">
+        <span class="verdict-badge" style="background:var(--ink-primary)">READY FOR LIVE AGENTS</span>
+        <h2 class="verdict-headline">No Fake Scores — Run Real Independent AI Agents</h2>
+        <p class="verdict-summary">
+          Below are the <strong>exact real-world hard constraints</strong> (QLD age/tobacco/liquor laws + Walloon T1 train math) for your current inputs.
+          To get a live, unscripted verdict from independent <strong>ATS/Sapia</strong> and <strong>Store Manager</strong> agents on YOUR own resume and answers, paste a Gemini or OpenAI API key at the bottom left and hit <strong>Run Live Multi-Agent Simulation</strong> (or inspect our completed 6-agent Walloon experiment below).
+        </p>
+      </div>
+    `;
+    return;
+  }
+
+  const { atsResult, managerResult, physics, finalOutcome } = liveAgentResult;
+  el.innerHTML = `
+    <div class="agent-card ${finalOutcome}">
+      <span class="verdict-badge">LIVE MULTI-AGENT VERDICT: ${finalOutcome.replace(/_/g, ' ')}</span>
+      <h2 class="verdict-headline">${esc(managerResult ? managerResult.headline : atsResult.headline)}</h2>
+      <p class="verdict-summary">${esc(managerResult ? managerResult.vsLocalCompetition : atsResult.reasoning)}</p>
+    </div>
+
+    <div class="agent-card">
+      <p class="sim-msg-label">Agent 1 · ATS &amp; Sapia.ai Screener (${esc(atsResult.verdict)})</p>
+      <h3 class="event-headline">${esc(atsResult.headline)}</h3>
+      <p class="event-narrative">${esc(atsResult.reasoning)}</p>
+      ${atsResult.commuteAssessment ? `<div class="event-evidence"><strong>Commute check:</strong> ${esc(atsResult.commuteAssessment)}</div>` : ''}
+      ${atsResult.sapiaAssessment ? `<div class="event-evidence"><strong>Sapia check:</strong> ${esc(atsResult.sapiaAssessment)}</div>` : ''}
+      ${atsResult.biggestFix ? `<div class="event-fix"><strong>Highest-impact fix:</strong> ${esc(atsResult.biggestFix)}</div>` : ''}
+    </div>
+
+    ${
+      managerResult
+        ? `
+      <div class="agent-card">
+        <p class="sim-msg-label">Agent 2 · Skeptical ${esc(physics.store.name)} Store Manager (${esc(managerResult.verdict)})</p>
+        <p class="event-narrative"><strong>10-Second Resume Thought:</strong> "${esc(managerResult.tenSecondReaction)}"</p>
+        <div class="event-evidence"><strong>Tough Interview Grill Question:</strong> "${esc(managerResult.hardGrillQuestion)}"</div>
+        <pre class="sim-msg-bubble" style="margin-top:8px">${esc(managerResult.simulatedMessage)}</pre>
+        <div class="event-fix"><strong>Manager's Blunt Advice:</strong> ${esc(managerResult.bluntAdvice)}</div>
+      </div>
+    `
+        : `
+      <div class="agent-card">
+        <p class="sim-msg-label">Agent 2 · ${esc(physics.store.name)} Store Manager</p>
+        <p class="event-narrative">Never saw your application—Agent 1 auto-rejected it before it reached the Store Manager's desk.</p>
+      </div>
+    `
+    }
+  `;
+}
+
+function renderHardPhysics({ physics }) {
+  const el = document.getElementById('hard-physics-panel');
+  const { store, dept, legalFlags, transitReport } = physics;
+
+  el.innerHTML = `
+    <h3 class="section-subhead">Grounded Real-World Physics (No Guesses — Exact Law &amp; Walloon T1 Rail Clock)</h3>
+    <ol class="timeline">
+      <li class="timeline-event ${legalFlags.length ? 'BLOCKED' : 'INTERVIEW'}">
+        <div class="event-meta">
+          <span class="event-time">QLD LAW &amp; PORTAL GATES</span>
+          <span class="event-actor">${legalFlags.length ? 'HARD KNOCKOUTS' : 'LEGALLY CLEARED'}</span>
+        </div>
+        <h4 class="event-headline">${esc(store.name)} · ${esc(dept.label)}</h4>
+        <p class="event-narrative">
+          ${
+            legalFlags.length
+              ? legalFlags.map((f) => esc(f)).join(' | ')
+              : `Age 17 (MA000004 60% junior rate) is legally cleared for ${dept.label}; no driver's license required in-store.`
+          }
+        </p>
+      </li>
+      <li class="timeline-event ${transitReport.failedShifts.length ? 'BLOCKED' : transitReport.warnShifts.length ? 'FRICTION' : 'INTERVIEW'}">
+        <div class="event-meta">
+          <span class="event-time">WALLOON T1 RAIL CLOCK</span>
+          <span class="event-actor">${transitReport.results.length} shifts · ${transitReport.totalWeeklyHours}h/wk · $${store.commute.fareAud.toFixed(2)}/trip</span>
+        </div>
+        <h4 class="event-headline">${esc(store.commute.mode)}</h4>
+        <div class="event-evidence">
+          ${
+            transitReport.results.length
+              ? transitReport.results.map((r) => `${r.day} ${r.start}-${r.end}: [${r.status}] ${esc(r.summary)}`).join('<br />')
+              : 'No weekly shifts enabled.'
+          }
+        </div>
+      </li>
+    </ol>
+  `;
+}
+
+function renderExperimentPanel() {
+  const el = document.getElementById('experiment-panel');
+  el.innerHTML = `
+    <p class="stage-intro">${esc(LIVE_AGENT_EXPERIMENT.summary)}</p>
+    <div class="exp-grid">
+      ${LIVE_AGENT_EXPERIMENT.candidates
+        .map(
+          (c) => `
+        <article class="exp-card">
+          <h3>${esc(c.name)}</h3>
+          <p class="exp-meta">${esc(c.profile)}</p>
+          <span class="verdict-pill ${c.atsVerdict === 'AUTO_REJECTED' ? 'AUTO_REJECTED' : 'INTERVIEW_INVITE'}">ATS: ${c.atsVerdict}</span>
+          <p class="exp-meta">${esc(c.atsSummary)}</p>
+          <ul class="exp-list">
+            ${c.storeOutcomes.map((o) => `<li><strong>${esc(o.store)}: ${esc(o.verdict)}</strong> — ${esc(o.note)}</li>`).join('')}
+          </ul>
+        </article>
+      `
+        )
+        .join('')}
+    </div>
+    <h3 class="section-subhead">4 Real-World Traps Uncovered by the Independent Agents</h3>
+    <div class="discovery-grid">
+      ${LIVE_AGENT_EXPERIMENT.emergentDiscoveries
+        .map(
+          (d) => `
+        <div class="discovery-item">
+          <strong>${esc(d.title)}</strong>
+          <span>${esc(d.detail)}</span>
+        </div>
+      `
+        )
+        .join('')}
+    </div>
+  `;
 }
 
 function wireInputListeners() {
@@ -429,9 +465,6 @@ function wireInputListeners() {
   }
   const selDept = document.getElementById('sel-dept');
   if (selDept) selDept.addEventListener('change', (e) => { input.departmentId = e.target.value; renderAll(); });
-
-  const selTiming = document.getElementById('sel-timing');
-  if (selTiming) selTiming.addEventListener('change', (e) => { input.postingTiming = e.target.value; renderAll(); });
 
   document.querySelectorAll('input[name="transportAnswer"]').forEach((r) =>
     r.addEventListener('change', (e) => { input.transportAnswer = e.target.value; renderAll(); })
@@ -453,9 +486,7 @@ function wireInputListeners() {
   bindCheck('chk-lift', 'hasLiftForOffHours');
   bindCheck('chk-holidays', 'schoolHolidaysAvailable');
   bindCheck('chk-sapia-48h', 'completedSapiaIn48h');
-  bindCheck('chk-coles-multi', 'colesMultiStore');
 
-  // Raw resume textarea
   const resumeTa = document.getElementById('resume-textarea');
   if (resumeTa) {
     resumeTa.addEventListener('input', (e) => {
@@ -463,15 +494,15 @@ function wireInputListeners() {
       renderAll(true);
     });
   }
+
   const bindBtn = (id, fn) => {
     const b = document.getElementById(id);
     if (b) b.addEventListener('click', fn);
   };
-  bindBtn('btn-cv-strong', () => { input.resumeText = SAMPLE_RESUMES.strongWalloon17; renderAll(); });
-  bindBtn('btn-cv-weak', () => { input.resumeText = SAMPLE_RESUMES.weakMistake17; renderAll(); });
+  bindBtn('btn-cv-jordan', () => { input.resumeText = SAMPLE_RESUMES.jordanWalloon17; renderAll(); });
+  bindBtn('btn-cv-liam', () => { input.resumeText = SAMPLE_RESUMES.liamUncoached17; renderAll(); });
   bindBtn('btn-cv-clear', () => { input.resumeText = ''; renderAll(); });
 
-  // Shift clock inputs
   document.querySelectorAll('.shift-enable').forEach((cb) => {
     cb.addEventListener('change', (e) => {
       input.shifts[Number(e.target.dataset.idx)].enabled = e.target.checked;
@@ -491,7 +522,6 @@ function wireInputListeners() {
     });
   });
 
-  // Sapia textareas
   document.querySelectorAll('.sapia-q-input').forEach((ta) => {
     ta.addEventListener('input', (e) => {
       input.sapiaAnswers[e.target.dataset.qid] = e.target.value;
@@ -507,190 +537,39 @@ function wireInputListeners() {
   });
 }
 
-function renderReplay(sim) {
-  const banner = document.getElementById('outcome-banner');
-  const badgeText =
-    sim.outcome === 'INTERVIEW_INVITE'
-      ? 'OUTCOME: INTERVIEW INVITE'
-      : sim.outcome === 'GHOSTED_IN_POOL'
-      ? 'OUTCOME: GHOSTED / STUCK IN POOL'
-      : 'OUTCOME: AUTO-REJECTED';
+document.getElementById('btn-run-agents').addEventListener('click', async () => {
+  const provider = document.getElementById('llm-provider').value;
+  const apiKey = document.getElementById('llm-api-key').value.trim();
+  const statusLine = document.getElementById('agent-status-line');
 
-  banner.className = `verdict-card ${sim.outcome}`;
-  banner.innerHTML = `
-    <span class="verdict-badge">${badgeText}</span>
-    <h2 class="verdict-headline">${esc(sim.outcomeTitle)}</h2>
-    <p class="verdict-summary">${esc(sim.outcomeNarrative)}</p>
-  `;
-
-  const msgBox = document.getElementById('simulated-msg-box');
-  msgBox.innerHTML = `
-    <p class="sim-msg-label">Simulated Message / Result You Receive</p>
-    <pre class="sim-msg-bubble">${esc(sim.simulatedMessage)}</pre>
-  `;
-
-  const tl = document.getElementById('timeline-container');
-  tl.innerHTML = `
-    <h3 class="section-subhead">14-Day Event Replay — How It Actually Went</h3>
-    <ol class="timeline">
-      ${sim.events
-        .map(
-          (ev) => `
-        <li class="timeline-event ${ev.status}">
-          <div class="event-meta">
-            <span class="event-time">${esc(ev.time)}</span>
-            <span class="event-actor">${esc(ev.actor)} · ${ev.status}</span>
-          </div>
-          <h4 class="event-headline">${esc(ev.headline)}</h4>
-          <p class="event-narrative">${esc(ev.narrative)}</p>
-          ${ev.evidence ? `<div class="event-evidence">${esc(ev.evidence)}</div>` : ''}
-          ${ev.fix ? `<div class="event-fix"><strong>What changes this:</strong> ${esc(ev.fix)}</div>` : ''}
-        </li>
-      `
-        )
-        .join('')}
-    </ol>
-  `;
-
-  const qEl = document.getElementById('queue-container');
-  if (!sim.queueRanking) {
-    qEl.innerHTML = `
-      <h3 class="section-subhead">Store Manager Shortlist Queue</h3>
-      <p class="stage-intro">Your application was stopped before reaching the Store Manager's shortlist queue. Fix the red blocked event above and re-run.</p>
-    `;
-  } else {
-    qEl.innerHTML = `
-      <h3 class="section-subhead">Inside ${esc(sim.store.name)}'s Shortlist Queue (Cut-off: Top ${sim.queueRanking.shortlistCutoff})</h3>
-      <div class="queue-list">
-        ${sim.queueRanking.rankedPool
-          .map(
-            (cand, idx) => `
-          <div class="queue-row ${cand.isUser ? 'is-user' : ''}">
-            <span class="queue-rank">#${idx + 1}</span>
-            <div class="queue-info">
-              <span>${esc(cand.label)}</span>
-              <span class="queue-sub">${esc(cand.wageBand)} · ${esc(cand.availabilityNote)}</span>
-            </div>
-            <span class="queue-pts">${cand.rosterScore} pts</span>
-          </div>
-        `
-          )
-          .join('')}
-      </div>
-    `;
-  }
-}
-
-function renderHistory() {
-  const tbody = document.getElementById('history-tbody');
-  if (runHistory.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="5">Press <strong>Run 14-Day Simulation</strong> to record a run, then tweak your resume, shift hours, or answers to compare before vs. after.</td></tr>`;
+  if (!apiKey) {
+    liveAgentError = 'Paste a Google Gemini or OpenAI API key into the key box to invoke live independent AI agents (your key stays in your browser and is never saved). Or run via terminal: GEMINI_API_KEY=... npm run agents.';
+    liveAgentResult = null;
+    renderLiveAgentOutput();
     return;
   }
 
-  tbody.innerHTML = runHistory
-    .map(
-      (r) => `
-      <tr>
-        <td><strong>Run #${r.runNum}</strong>${r.label ? `<br /><span class="queue-sub">${esc(r.label)}</span>` : ''}</td>
-        <td><strong>${esc(r.storeName)}</strong><br /><span class="queue-sub">${esc(r.deptLabel)}</span></td>
-        <td><span class="verdict-pill ${r.outcome}">${r.outcome.replace(/_/g, ' ')}</span></td>
-        <td>${esc(r.turningPoint)}</td>
-        <td>${esc(r.rankText)}</td>
-      </tr>
-    `
-    )
-    .join('');
-}
+  isRunningAgents = true;
+  liveAgentError = null;
+  renderLiveAgentOutput();
 
-function wireGlobalButtons() {
-  document.getElementById('btn-run-sim').addEventListener('click', () => {
-    const sim = runHiringSimulation(input);
-    logRun(sim);
-    renderAll();
-  });
+  try {
+    liveAgentResult = await runLiveMultiAgentSimulation(
+      input,
+      { provider, apiKey },
+      (msg) => {
+        statusLine.textContent = msg;
+      }
+    );
+    statusLine.textContent = 'Live multi-agent simulation complete.';
+  } catch (err) {
+    liveAgentError = err?.message || String(err);
+    statusLine.textContent = 'Agent run failed—check API key or network.';
+  } finally {
+    isRunningAgents = false;
+    renderLiveAgentOutput();
+  }
+});
 
-  document.getElementById('btn-clear-history').addEventListener('click', () => {
-    runHistory = [];
-    renderHistory();
-  });
-
-  const applyPreset = (label, patchFn, tab = 0) => {
-    input = createDefaultSimInput();
-    patchFn(input);
-    activeTab = tab;
-    const sim = runHiringSimulation(input);
-    logRun(sim, label);
-    renderAll();
-  };
-
-  document.getElementById('preset-win-kmart').addEventListener('click', () =>
-    applyPreset('Winning Kmart Run', () => {}, 0)
-  );
-
-  document.getElementById('preset-win-iga').addEventListener('click', () =>
-    applyPreset(
-      'Walkable IGA Walloon',
-      (s) => {
-        s.storeId = 'iga-walloon';
-        s.departmentId = 'checkout';
-        s.igaDropTiming = 'quiet-midweek';
-      },
-      3
-    )
-  );
-
-  document.getElementById('preset-fail-rookie').addEventListener('click', () =>
-    applyPreset(
-      'Rookie Mistakes',
-      (s) => {
-        s.storeId = 'woolworths-riverlink';
-        s.transportAnswer = 'no-no-car';
-        s.resumeText = SAMPLE_RESUMES.weakMistake17;
-        s.sapiaAnswers = { ...SAPIA_PRESET_ANSWERS.weak };
-      },
-      1
-    )
-  );
-
-  document.getElementById('preset-fail-train').addEventListener('click', () =>
-    applyPreset(
-      'Walloon Train Clash',
-      (s) => {
-        s.storeId = 'woolworths-riverlink';
-        s.departmentId = 'fresh';
-        s.shifts = createDefaultShifts().map((sh) =>
-          sh.day === 'Sat' ? { ...sh, enabled: true, start: '05:30', end: '13:00' } : sh
-        );
-      },
-      2
-    )
-  );
-
-  document.getElementById('preset-fail-sapia-ai').addEventListener('click', () =>
-    applyPreset(
-      'AI-Pasted Sapia',
-      (s) => {
-        s.storeId = 'kmart-riverlink';
-        s.sapiaAnswers = { ...SAPIA_PRESET_ANSWERS.aiPasted };
-      },
-      3
-    )
-  );
-
-  document.getElementById('preset-fail-voicemail').addEventListener('click', () =>
-    applyPreset(
-      'Missed Call (No Voicemail)',
-      (s) => {
-        s.storeId = 'kmart-riverlink';
-        s.voicemailEnabled = false;
-      },
-      0
-    )
-  );
-}
-
-wireGlobalButtons();
-const initialSim = runHiringSimulation(input);
-logRun(initialSim, 'Initial Run');
+renderExperimentPanel();
 renderAll();

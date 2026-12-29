@@ -1,21 +1,27 @@
 # Interviewme
 
-A **14-day discrete-event retail application simulator** built specifically for a **17-year-old without a driver's license living in Walloon, QLD (4306)**.
+A **real Multi-Agent Retail Hiring Simulator** for a **17-year-old without a driver's license living in Walloon, QLD (4306)**.
 
-Instead of checklists or fake generated statistics, you put in **what you are actually applying with**—your real pasted resume text, your real weekly shift clock times, and your real written Sapia chat answers—and run a **Day 0 → Day 14 replay** showing exactly how your application goes inside real local retail hiring systems.
+Zero synthetic datasets. Zero hardcoded fake point scores. Independent AI agents—an **ATS & Sapia.ai Screener Agent** and a skeptical **Queensland Store Manager Agent**—read your actual pasted resume, your actual weekly shift clock times, and your actual written Sapia answers, grounded in real Queensland law and Walloon Station's hourly T1 train timetable.
 
-## How the Simulation Works
+## What's Inside
 
-1. **Raw Resume Text Parser (`src/engine/resumeParser.js`)** — Parses your actual pasted text (not checkboxes): checks mobile/email parsing, detects self-sabotaging phrases like `"no driver's license"`, checks whether you reassured Ipswich managers about Walloon's 13-minute train line, and outputs a 10-second Store Manager scan.
-2. **Real Walloon Station T1 Train Clock (`src/engine/transitSimulator.js`)** — Tests every shift start and finish time you enter against Queensland Rail's real hourly Walloon departures (`:13` outbound to Ipswich, `:34 → :47` back to Walloon, \$0.50 flat fare) plus the 14-minute Riverlink walk. Flags impossible early opens or stranded late finishes down to the minute.
-3. **Sapia.ai 3-Question HEXACO & STAR Evaluator (`src/engine/sapiaSimulator.js`)** — Scores your typed answers to 3 real-style behavioural prompts on word count (50–150w), real-event specificity, personal `"I"` actions, outcomes, HEXACO retail signals, 48-hour expiry, and AI-buzzword flagging.
-4. **14-Day Discrete-Event Hiring Replay & Competing Shortlist (`src/engine/hiringSimulation.js`)** — Plays out Day 0 → Day 14 step by step across the ATS knockout filter, Walloon train clock, portal assessment, the store's competing candidate queue (showing how your 60% MA000004 junior wage fit + peak shifts rank against other applicants), school-hour phone callback/voicemail, and quiet-hour store visits. Saves every run so you can edit one thing and compare **Before vs. After**.
+- **[SIMULATION_REPORT.md](SIMULATION_REPORT.md)** — Full unscripted results from our live 6-agent Walloon experiment (`Liam` vs. `Jordan` vs. `Chloe` across ATS/Sapia, IGA Walloon, Kmart Riverlink, and Woolworths Riverlink) plus the 5 real-world catches the agents uncovered.
+- **[RESEARCH.md](RESEARCH.md)** — Verified primary-source facts (Translink T1 Walloon timetables & \$0.50 flat fares, Fair Work `MA000004` 60% 17yo rate, QLD under-18 tobacco & liquor laws, Woolworths/Kmart/Coles/ALDI/IGA hiring steps).
+- **`src/agents/multiAgentRunner.js` & `src/agents/agentPrompts.js`** — Real multi-agent orchestrator calling independent LLM agents (Google Gemini or OpenAI API) in sequence—Store Manager Agent only sees applications that survive the ATS/Sapia Agent.
+- **`src/engine/transitSimulator.js`** — Clock-accurate Walloon Station T1 rail physics (`:13` outbound → `:40` Riverlink; `:34 → :47` return).
+- **`src/cli/runAgents.js`** — Run live multi-agent simulations straight from your terminal.
 
 ## Run Locally
 
 ```bash
+# 1. Verify grounded physics & multi-agent prompt tests
 npm test
-npm run serve
-```
 
-Then open `http://localhost:4173`. Primary-source research backing every rule is in [RESEARCH.md](RESEARCH.md).
+# 2. Launch the web UI (includes live multi-agent runner + 6-agent experiment replay)
+npm run serve
+# Open http://localhost:4173
+
+# 3. Or run live independent AI agents directly from CLI
+GEMINI_API_KEY=your_key npm run agents
+```

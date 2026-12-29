@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Interviewme — 14-Day Retail Application Simulator (Walloon, QLD)</title>
+  <title>Interviewme — Multi-Agent Retail Application Simulator (Walloon, QLD)</title>
   <meta
     name="description"
-    content="Paste your real resume, enter your real shift clock times, type your real Sapia chat answers, and simulate day-by-day what actually happens when a 17-year-old from Walloon QLD without a driver's license applies to local retail stores."
+    content="Multi-agent retail hiring simulator for a 17-year-old without a driver's license living in Walloon, QLD. Powered by real independent LLM agents (ATS/Sapia Screener + Skeptical Queensland Store Manager) grounded in QLD law and Walloon T1 train schedules—zero fake scores."
   />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318694a'/%3E%3Cpath d='M9 16.5l4.5 4.5L23 11.5' stroke='%23fff' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -21,81 +21,70 @@
   <header class="site-header">
     <div class="header-inner">
       <div class="header-copy">
-        <p class="eyebrow">Walloon QLD 4306 · Discrete-Event Application Simulation</p>
-        <h1>Interviewme: See Exactly How Your Application Plays Out</h1>
+        <p class="eyebrow">Walloon QLD 4306 · Real Multi-Agent Simulation · Zero Fake Scores</p>
+        <h1>Interviewme: Multi-Agent Retail Hiring Simulator</h1>
         <p class="subtitle">
-          Put in your <strong>real resume text</strong>, your <strong>real shift clock times</strong>, and your
-          <strong>real Sapia chat answers</strong>. Hit Run Simulation to watch Day 0 through Day 14 play out
-          through the ATS parser, Walloon's hourly T1 train clock, Sapia scoring, the store's competing shortlist, and the Store Manager's phone call.
+          Put in your <strong>actual resume</strong>, <strong>actual weekly shift times</strong>, and <strong>actual Sapia chat answers</strong>.
+          Real independent AI agents—an <strong>ATS &amp; Sapia Screener Agent</strong> and a skeptical <strong>Queensland Store Manager Agent</strong>—judge your application live, grounded in QLD law and Walloon Station's real hourly T1 train timetable.
         </p>
       </div>
       <div class="context-strip" aria-label="Candidate baseline">
         <span class="context-tag">Age: 17 (MA000004 · 60%)</span>
         <span class="context-tag">No Driver's License</span>
-        <span class="context-tag">Walloon T1 Train: :13 out / :47 back · $0.50</span>
+        <span class="context-tag">Walloon T1: :13 out / :47 back · $0.50</span>
       </div>
     </div>
   </header>
 
-  <section class="preset-bar" aria-label="Load test scenarios">
-    <span class="preset-label">Test a scenario:</span>
-    <button type="button" class="preset-btn" id="preset-win-kmart">Winning Run (Kmart Riverlink)</button>
-    <button type="button" class="preset-btn" id="preset-win-iga">Walkable Run (IGA Walloon)</button>
-    <button type="button" class="preset-btn" id="preset-fail-rookie">Rookie Mistakes (Weak CV + No-Car Click)</button>
-    <button type="button" class="preset-btn" id="preset-fail-train">Walloon Train Clash (Midnight / 5am)</button>
-    <button type="button" class="preset-btn" id="preset-fail-sapia-ai">AI-Pasted Sapia Answers (Flagged)</button>
-    <button type="button" class="preset-btn" id="preset-fail-voicemail">Made Shortlist → Missed Call (No Voicemail)</button>
-  </section>
-
   <main class="workspace">
-    <!-- Left Column: What You Are Applying With -->
+    <!-- Left Column: Candidate Inputs + Live Agent Config -->
     <section class="panel" aria-label="Your Application Inputs">
-      <nav class="stage-tabs stage-tabs-4" id="input-tabs" aria-label="Application input sections"></nav>
+      <nav class="stage-tabs" id="input-tabs" aria-label="Application input sections"></nav>
       <div class="panel-body" id="input-panel"></div>
-      <div class="run-bar">
-        <span class="run-bar-note">Every change updates live — press Run to log &amp; compare against earlier runs.</span>
-        <button type="button" class="btn btn-primary btn-run" id="btn-run-sim">Run 14-Day Simulation →</button>
+      <div class="agent-config-bar">
+        <div class="agent-config-grid">
+          <div>
+            <label class="mini-label" for="llm-provider">Agent LLM Provider</label>
+            <select id="llm-provider">
+              <option value="gemini" selected>Google Gemini API (gemini-2.5-flash)</option>
+              <option value="openai">OpenAI API (gpt-4o-mini)</option>
+            </select>
+          </div>
+          <div>
+            <label class="mini-label" for="llm-api-key">Your API Key (stays in browser only)</label>
+            <input type="password" id="llm-api-key" placeholder="Paste Gemini or OpenAI API key to run live agents..." autocomplete="off" />
+          </div>
+        </div>
+        <div class="run-bar-inline">
+          <span class="run-bar-note" id="agent-status-line">Hard legal &amp; Walloon train physics update live. Add a key to run live AI agents (or use CLI: <code>npm run agents</code>).</span>
+          <button type="button" class="btn btn-primary" id="btn-run-agents">Run Live Multi-Agent Simulation →</button>
+        </div>
       </div>
     </section>
 
-    <!-- Right Column: How It Actually Went (Day-by-Day Event Replay) -->
-    <aside class="readout-stack" aria-label="14-Day Simulation Replay">
+    <!-- Right Column: Live Hard-Physics Pre-Flight + Live Agent Output -->
+    <aside class="readout-stack" aria-label="Live Agent Verdicts & Physics Check">
       <section class="panel">
-        <div id="outcome-banner" class="verdict-card"></div>
-        <div id="simulated-msg-box" class="sim-msg-wrap"></div>
-        <div id="timeline-container" class="timeline-wrap"></div>
-        <div id="queue-container" class="queue-wrap"></div>
+        <div id="live-agent-output"></div>
+        <div id="hard-physics-panel" class="timeline-wrap"></div>
       </section>
     </aside>
   </main>
 
-  <!-- Run History (Before vs After Counterfactual Comparison) -->
-  <section class="comparison-section" aria-label="Simulation run history">
+  <!-- Full-Width Section: Real Unscripted 6-Agent Experiment Results -->
+  <section class="comparison-section" aria-label="Real 6-agent Walloon experiment results">
     <div class="panel">
       <div class="panel-header">
-        <h2 class="panel-title">Your Simulation Run History (Before vs. After)</h2>
-        <button type="button" class="btn btn-sm" id="btn-clear-history">Clear History</button>
+        <h2 class="panel-title">Live 6-Agent Walloon Experiment (Liam vs. Jordan vs. Chloe — Unscripted Verdicts)</h2>
+        <span class="context-tag">Zero Hardcoded Points · Verbatim Agent Outcomes</span>
       </div>
-      <div class="table-scroll">
-        <table class="compare-table" id="history-table">
-          <thead>
-            <tr>
-              <th>Run #</th>
-              <th>Store &amp; Role</th>
-              <th>Outcome</th>
-              <th>Turning Point (Exact Day &amp; Cause)</th>
-              <th>Shortlist Rank</th>
-            </tr>
-          </thead>
-          <tbody id="history-tbody"></tbody>
-        </table>
-      </div>
+      <div class="panel-body" id="experiment-panel"></div>
     </div>
   </section>
 
   <footer class="site-footer">
-    <span><strong>Interviewme</strong> — Real Walloon Station T1 train math, raw resume parsing, Sapia HEXACO/STAR evaluation, and 14-day discrete-event hiring replay.</span>
-    <span>Primary sources documented in <code>RESEARCH.md</code>.</span>
+    <span><strong>Interviewme</strong> — Independent Multi-Agent Hiring Simulation (ATS/Sapia Agent + Skeptical Queensland Store Manager Agent) grounded in Translink T1 &amp; QLD law.</span>
+    <span>See <code>SIMULATION_REPORT.md</code> and <code>RESEARCH.md</code> in the repository.</span>
   </footer>
 
   <script type="module" src="./src/app.js"></script>

@@ -1,11 +1,12 @@
 {
   "name": "interviewme",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Deterministic retail online application simulator for a 17-year-old without a driver's license in Walloon, QLD (4306).",
+  "description": "Multi-agent retail hiring simulator for a 17-year-old without a driver's license in Walloon, QLD (4306).",
   "scripts": {
     "test": "node --test tests/simulator.test.js",
-    "serve": "python3 -m http.server 4173"
+    "serve": "python3 -m http.server 4173",
+    "agents": "node src/cli/runAgents.js"
   }
 }
