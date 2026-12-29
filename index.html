@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en-AU">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Interviewme — Walloon QLD 17-Year-Old Retail Application Simulator</title>
+  <meta
+    name="description"
+    content="Deterministic simulator showing how a 17-year-old without a driver's license living in Walloon, QLD passes real Australian retail online applications to get an interview."
+  />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318694a'/%3E%3Cpath d='M9 16.5l4.5 4.5L23 11.5' stroke='%23fff' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="header-copy">
+        <p class="eyebrow">Walloon QLD 4306 · Real Portal Rules · Zero Fake Data</p>
+        <h1>Interviewme: Retail Online Application Simulator</h1>
+        <p class="subtitle">
+          Simulate how a 17-year-old living in Walloon without a driver's license clears real Queensland retail
+          hiring gates—transit, age laws, availability matrices, Sapia chat interviews, and manager shortlists—to land an interview.
+        </p>
+      </div>
+      <div class="context-strip" aria-label="Candidate baseline">
+        <span class="context-tag">Age: 17 (MA000004 · 60% Junior)</span>
+        <span class="context-tag">License: None</span>
+        <span class="context-tag">Walloon Station → Ipswich: 13 min · $0.50</span>
+      </div>
+    </div>
+  </header>
+
+  <section class="preset-bar" aria-label="Quick simulation scenarios">
+    <span class="preset-label">Load a real scenario:</span>
+    <button type="button" class="preset-btn" id="preset-optimal">Best Path (Kmart Riverlink)</button>
+    <button type="button" class="preset-btn" id="preset-local-iga">Fastest Walkable Path (IGA Walloon)</button>
+    <button type="button" class="preset-btn" id="preset-common-mistakes">Common 17yo Mistakes (Auto-Reject)</button>
+    <button type="button" class="preset-btn" id="preset-legal-trap">QLD Legal Trap (Tobacco / Liquor)</button>
+    <button type="button" class="preset-btn" id="preset-coles-eoi">Coles EOI Matchability Path</button>
+  </section>
+
+  <main class="workspace">
+    <!-- Left Column: Interactive 5-Stage Simulator -->
+    <section class="panel" aria-label="Interactive Application Simulator">
+      <nav class="stage-tabs" id="stage-tabs" aria-label="Simulation stages"></nav>
+      <div class="panel-body" id="stage-content"></div>
+    </section>
+
+    <!-- Right Column: Live Deterministic Gate Engine Readout -->
+    <aside class="readout-stack" aria-label="Live Hiring Gate Verdict">
+      <section class="panel">
+        <div id="verdict-banner" class="verdict-card"></div>
+        <div id="store-intel" class="intel-block"></div>
+        <div id="gate-audit" class="audit-list"></div>
+      </section>
+    </aside>
+  </main>
+
+  <!-- Full-Width Live Comparison Matrix Across All Real Walloon Retail Paths -->
+  <section class="comparison-section" aria-label="Compare all Walloon retail paths">
+    <div class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title">All Real Walloon-Reachable Retail Paths (Simulated Against Your Current Choices)</h2>
+        <span class="meta-chip">Deterministic · No Random Scores</span>
+      </div>
+      <div class="table-scroll">
+        <table class="compare-table" id="compare-table">
+          <thead>
+            <tr>
+              <th>Store &amp; Hub</th>
+              <th>Real Walloon Commute</th>
+              <th>Portal &amp; Assessment</th>
+              <th>Simulated Outcome</th>
+              <th>First Blocker / Advantage</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="compare-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <footer class="site-footer">
+    <span>Built for <strong>Interviewme</strong> — grounded in verified Translink QLD, Fair Work MA000004, QLD Health, Woolworths, Coles, Kmart, Target, ALDI, and IGA Walloon rules.</span>
+    <span>See <code>RESEARCH.md</code> in the repository for every primary source.</span>
+  </footer>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>
